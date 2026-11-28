@@ -136,7 +136,7 @@ cat("Test B passed: Output dimensions are correct.\n")
 
 
 #Test C: Recovery of known parameters
-set.seed(1234)
+set.seed(20261013)
 
 n <- 1000
 

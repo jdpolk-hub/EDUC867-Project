@@ -1,7 +1,9 @@
 ---
-title: "report"
+title: "EDUC867 Final Project"
 author: "Joy Polk"
-format: html
+format: 
+  html: default
+  pdf: default
 editor: visual
 ---
 
@@ -17,6 +19,12 @@ This section will describe the data source, sample, variables, and any data prep
 
 This section will describe the statistical methods and analytic procedures used to address the research question(s).
 
+#### Statistical Power Analysis
+
+#### Multiple Imputation
+
+#### Regression Analysis
+
 ## Results
 
 This section will present the results of the analysis, including relevant estimates, tables, and figures.
@@ -28,6 +36,12 @@ mean(x)
 ```
 
 The results from the analysis will be interpreted and summarized here.
+
+#### Statistical Power Analysis
+
+#### Multiple Imputation
+
+#### Regression Analysis
 
 ## Reproducibility
 
