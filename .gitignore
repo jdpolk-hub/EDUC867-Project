@@ -1,3 +1,4 @@
+
 output/
 .Rproj.user/
 .Rhistory
@@ -6,3 +7,9 @@ output/
 .quarto/
 *.html
 *_files/
+
+# Include final report and presentation
+!/report.html
+!/report_files/
+!/presentation.html
+!/presentation_files/

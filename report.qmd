@@ -4,50 +4,3361 @@ author: "Joy Polk"
 format: 
   html: default
   pdf: default
-editor: visual
+editor: source
 ---
 
-## Introduction
-
-This section will introduce the research problem, purpose, and research question(s).
-
-## Data
-
-This section will describe the data source, sample, variables, and any data preparation process.
-
-## Methods
-
-This section will describe the statistical methods and analytic procedures used to address the research question(s).
-
-#### Statistical Power Analysis
-
-#### Multiple Imputation
-
-#### Regression Analysis
-
-## Results
-
-This section will present the results of the analysis, including relevant estimates, tables, and figures.
-
 ```{r}
+#| label: setup
+#| include: false
 
-x <- 0:10
-mean(x)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(mice)
+
+source("R/regression_functions.R")
+
+set.seed(20261208)
+
 ```
 
-The results from the analysis will be interpreted and summarized here.
+## Introduction {#sec-introduction}
 
-#### Statistical Power Analysis
+Multiple linear regression is widely used to examine relationships between variables and inform research conclusions. However, the statistical evidence obtained from a regression analysis depends not only on the magnitude of the underlying relationships but also on sample size, sampling variability, and the methods used to estimate uncertainty. These considerations are important because a lack of statistical significance does not necessarily indicate the absence of a meaningful relationship. In empirical applications, additional complexities, such as missing data and departures from model assumptions, may further complicate statistical inference and the interpretation of results.
 
-#### Multiple Imputation
+The purpose of this investigation is to examine how research design and analytical decisions shape the statistical evidence obtained through multiple linear regression. Specifically, this investigation addresses the following research question: How do sample size and population effect size influence statistical power, and how sensitive are empirical regression conclusions to the method used to estimate uncertainty?
 
-#### Regression Analysis
+To address this question, the investigation employs two complementary analytical approaches. First, a Monte Carlo simulation examines how sample size and population effect size influence statistical power, Type I error, parameter recovery, and the accuracy of uncertainty estimates under controlled conditions. Second, an empirical analysis examines the associations between stress, treatment group membership, and performance while addressing missing data through multiple imputation and comparing conventional and bootstrap standard errors. Together, these approaches provide insight into how study design and analytical decisions shape the strength and interpretation of statistical evidence produced through multiple linear regression.
 
-## Reproducibility
+## Data {#sec-data}
 
-To asses the portability of the project, I cloned the GitHub repository and rendered `report.qmd` on a second computer running Windows 11 x64 with R version 4.5.3. The report rendered successfully from the fresh clone without requiring any changes to the repository or project files. The `sessionInfo()` output below reports the R environment for the machine on which the report is currently rendered.
+The empirical dataset provided for this project is imported from `data/regression_final_project.csv`. The dataset contains measures of stress, treatment group membership, performance, time of day, socioeconomic status (SES), and grade point average (GPA), along with a unique identifier for each observation. Additional information regarding the sampling procedure, measurement instruments, and treatment assignment mechanism was not provided. Accordingly, the empirical analysis focuses on estimating associations rather than establishing causal relationships.
+
+The dataset is imported using a relative file path to support reproducibility across computers. Blank entries and values recorded as `NA` are treated as missing. Examining the structure of the imported dataset provides an initial assessment of its dimensions, variable names, and data types.
 
 ```{r}
+#| label: data-import
+
+# Import the empirical dataset
+data_raw <- read.csv(
+  "data/regression_final_project.csv",
+  stringsAsFactors = FALSE,
+  na.strings = c("", "NA")
+)
+
+# Examine the dataset structure
+str(data_raw)
+
+```
+
+The dataset contains `r nrow(data_raw)` observations and `r ncol(data_raw)` original variables. The outcome of interest is performance, and the two primary predictors are stress and treatment group membership. Time of day, SES, and GPA serve as auxiliary variables in the multiple imputation model, providing additional observed information that may help predict missing values.
+
+```{r}
+#| label: tbl-variable-description
+#| tbl-cap: "Description of the original empirical variables and their analytical roles."
+#| echo: false
+
+variable_description <- data.frame(
+  Variable = c("id", "stress", "tx", "performance", "time_of_day", "ses", "gpa"),
+  Type = c("Identifier", "Continuous", "Categorical (binary)",
+           "Continuous", "Categorical", "Continuous", "Continuous"),
+  Role = c("Observation identifier", "Primary predictor", "Primary predictor",
+           "Outcome", "Auxiliary variable", "Auxiliary variable", "Auxiliary variable")
+)
+
+kable(
+  variable_description,
+  col.names = c("Variable", "Variable Type", "Analytical Role"),
+  align = c("l", "l", "l")
+)
+
+```
+
+As summarized in @tbl-variable-description, the observation identifier is retained to track records throughout data preparation, imputation, and analysis. Because it labels observations rather than measures a substantive characteristic, it is excluded from distributional visualizations, the imputation model, and the regression model.
+
+Before transforming the data, validation checks are conducted to ensure that the required variables are present, identifiers are unique, continuous variables are numeric, and categorical variables contain the expected values. Numeric variables are also examined for non-finite values and their observed ranges. These checks help identify potential data quality or coding problems before they affect subsequent analyses.
+
+```{r}
+#| label: data-screening
+
+# Define required variables and continuous variables
+required_variables <- c(
+  "id", "stress", "tx", "performance",
+  "time_of_day", "ses", "gpa"
+)
+
+continuous_variables <- c(
+  "stress", "performance", "ses", "gpa"
+)
+
+# Verify dataset structure and variable values
+stopifnot(
+  all(required_variables %in% names(data_raw)),
+  !anyNA(data_raw$id),
+  anyDuplicated(data_raw$id) == 0,
+  anyDuplicated(data_raw) == 0,
+  all(vapply(
+    data_raw[continuous_variables],
+    is.numeric,
+    logical(1)
+  )),
+  all(vapply(
+    data_raw[continuous_variables],
+    function(x) all(is.finite(x[!is.na(x)])),
+    logical(1)
+  )),
+  setequal(
+    unique(data_raw$tx),
+    c("control", "treatment")
+  ),
+  setequal(
+    unique(data_raw$time_of_day),
+    c("morning", "afternoon", "evening")
+  )
+)
+
+# Examine observed numeric ranges
+sapply(
+  data_raw[continuous_variables],
+  range,
+  na.rm = TRUE
+)
+
+```
+
+Treatment group membership and time of day are converted to unordered factors so that R treats their categories as distinct groups rather than numeric quantities. Under treatment contrast coding, control and morning serve as their respective reference categories. Specifying reference categories explicitly ensures that comparisons have a consistent interpretation.
+
+Stress is standardized by subtracting its observed mean and dividing by its observed sample standard deviation:
+
+
+$$
+Z_i = \frac{X_i - \bar{X}_{obs}}{s_{obs}}
+$$ {#eq-standardization}
+
+
+where $\bar{X}_{obs}$ and $s_{obs}$ are the mean and sample standard deviation calculated using the observed stress values.
+
+Standardization expresses stress in standard deviation units, allowing the regression coefficient to be interpreted as the expected difference in performance associated with a one-standard-deviation increase in stress, holding treatment group membership constant. Standardization is performed before imputation to establish a common scale across the completed datasets. Missing stress values remain missing until the imputation procedure.
+
+```{r}
+#| label: data-preparation
+
+# Calculate observed stress mean and standard deviation
+stress_mean <- mean(data_raw$stress, na.rm = TRUE)
+stress_sd <- sd(data_raw$stress, na.rm = TRUE)
+
+# Verify that stress can be standardized
+stopifnot(
+  is.finite(stress_mean),
+  is.finite(stress_sd),
+  stress_sd > 0
+)
+
+# Prepare variables for analysis
+data_prepared <- data_raw %>%
+  mutate(
+    tx = factor(
+      tx,
+      levels = c("control", "treatment")
+    ),
+    time_of_day = factor(
+      time_of_day,
+      levels = c("morning", "afternoon", "evening")
+    ),
+    stress_z = (stress - stress_mean) / stress_sd
+  )
+
+# Verify data preparation
+stopifnot(
+  nrow(data_prepared) == nrow(data_raw),
+  is.factor(data_prepared$tx),
+  is.factor(data_prepared$time_of_day),
+  identical(
+    is.na(data_raw),
+    is.na(data_prepared[names(data_raw)])
+  ),
+  identical(
+    is.na(data_prepared$stress_z),
+    is.na(data_raw$stress)
+  ),
+  abs(mean(data_prepared$stress_z, na.rm = TRUE)) < 1e-8,
+  abs(sd(data_prepared$stress_z, na.rm = TRUE) - 1) < 1e-8
+)
+
+```
+
+The preparation checks verify that all observations and original missing-value locations are preserved, categorical variables are correctly represented as factors, and the observed standardized stress values have the expected mean and standard deviation.
+
+The original stress variable had an observed mean of `r round(stress_mean, 3)` and a standard deviation of `r round(stress_sd, 3)`. Following standardization, the observed mean was approximately zero and the standard deviation was one.
+
+The prepared dataset contains `r nrow(data_prepared)` observations and `r ncol(data_prepared)` variables, including the newly created standardized stress variable (`stress_z`). The original stress variable is retained for reference and descriptive analysis, but only the standardized version is used in the imputation and regression models. Including both versions in the imputation model would introduce redundant information because they are deterministic transformations of one another.
+
+To apply this preparation procedure to another dataset, the reader would modify the input file path, variable names, analytical roles, expected categorical values, reference categories, and variables requiring standardization. The validation criteria should also be adapted to the structure and measurement characteristics of the new dataset.
+
+The prepared dataset and standardization parameters are saved for subsequent inspection and reproducibility. The RDS format preserves R-specific variable attributes, including factor levels, while the CSV format allows the prepared data to be inspected using other software.
+
+```{r}
+#| label: save-prepared-data
+#| echo: false
+
+# Save the prepared dataset and standardization parameters
+dir.create("output", showWarnings = FALSE)
+
+saveRDS(data_prepared, "output/data_prepared.rds")
+
+write.csv(
+  data_prepared,
+  "output/data_prepared.csv",
+  row.names = FALSE,
+  na = ""
+)
+
+write.csv(
+  data.frame(Mean = stress_mean, SD = stress_sd),
+  "output/stress_parameters.csv",
+  row.names = FALSE
+)
+
+```
+
+The prepared data provide the foundation for the empirical analysis. Descriptive statistics and missing-data patterns are examined before imputation and regression estimation to better understand the characteristics of the available data and inform subsequent analytical decisions.
+
+## Methods {#sec-methods}
+
+The investigation consists of two complementary analytical components. First, a Monte Carlo simulation evaluates the statistical performance of a two-predictor multiple linear regression model across varying sample sizes and population effect sizes under controlled conditions. Second, an empirical analysis examines the associations between stress, treatment group membership, and performance using the same general regression framework.
+
+For the empirical analysis, descriptive statistics and missing-data patterns are examined before addressing missing values through multiple imputation. The regression model is subsequently estimated using a randomly selected completed dataset, and conventional and bootstrap standard errors are compared to evaluate the sensitivity of statistical conclusions to the method used to estimate uncertainty. Computational verification is incorporated throughout the investigation to assess the correctness of the regression implementation.
+
+### Statistical Power Analysis {#sec-power-methods}
+
+#### Simulation Design and Parameters
+
+A Monte Carlo simulation was conducted to examine how sample size and population effect size influence the statistical power of a multiple linear regression model with two predictors. Monte Carlo simulation involves repeatedly generating datasets under known population conditions, fitting a statistical model to each dataset, and summarizing its performance across replications. Because the population parameters are known, this approach also allows the accuracy of the estimation and inference procedures to be evaluated.
+
+Data were generated according to the following population model:
+
+$$
+Y_i = \beta_0 + \beta_1 X_{1i} + \beta_2 X_{2i} + \epsilon_i
+$$ {#eq-population-model}
+
+where
+
+$$
+X_{1i}, X_{2i} \overset{ind}{\sim} N(0,1),
+\qquad
+\epsilon_i \sim N(0,\sigma^2).
+$$ {#eq-population-distributions}
+
+The predictors and residual errors were generated independently. The population intercept, $\beta_0$, was fixed at 2, the coefficient for the second predictor, $\beta_2$, was fixed at 0.40, and the residual standard deviation, $\sigma$, was fixed at 1. The coefficient for the first predictor, $\beta_1$, was varied to represent null, small, and medium population effects.
+
+Sample size and the population coefficient of interest were varied systematically while the remaining population parameters were held constant. This design isolates the contributions of sample size and effect size to statistical power without introducing additional variation associated with predictor distributions, predictor correlations, or residual variance.
+
+The sample-size range was selected to examine statistical power across relatively small and large samples and to identify conditions under which small and medium population effects could be detected with adequate power. The null-effect condition was included to evaluate whether the testing procedure maintains the nominal Type I error rate when no population association exists for the predictor of interest.
+
+```{r}
+#| label: simulation-parameters
+
+# Define sample sizes and population effects
+sample_sizes <- c(50, 100, 200, 400, 600, 1000)
+effect_sizes <- c(0, 0.1, 0.3)
+
+# Create all combinations of sample size and effect size
+condition_grid <- expand.grid(
+  n = sample_sizes,
+  beta1 = effect_sizes
+)
+
+# Define fixed population parameters
+beta0 <- 2
+beta2 <- 0.4
+sigma <- 1
+
+# Define statistical decision criteria
+alpha <- 0.05
+target_power <- 0.80
+target_mcse <- 0.01
+
+# Determine the required number of replications
+n_replications <- ceiling(
+  0.5 * (1 - 0.5) / target_mcse^2
+)
+
+total_fits <- nrow(condition_grid) * n_replications
+
+```
+
+Sample sizes ranged from `r min(sample_sizes)` to `r format(max(sample_sizes), big.mark = ",")` observations. The coefficient of interest took values of `r paste(effect_sizes, collapse = ", ")`, representing null, small, and medium population effects, respectively. Because the predictors have unit variance and the residual standard deviation is fixed at one, these coefficients represent differences in the expected outcome, measured in residual standard deviation units, associated with a one-standard-deviation increase in the predictor, holding the other predictor constant.
+
+The number of replications was determined by specifying a maximum Monte Carlo standard error (MCSE) of `r target_mcse` for the estimated rejection rate. Increasing the number of replications reduces the simulation uncertainty associated with estimating statistical power and Type I error.
+
+The estimated MCSE of a proportion is given by:
+
+$$
+\widehat{MCSE}(\hat{p}) =
+\sqrt{\frac{\hat{p}(1-\hat{p})}{R}}
+$$ {#eq-mcse}
+
+where $\hat{p}$ is the estimated rejection rate and $R$ is the number of simulation replications. The underlying Monte Carlo standard error is largest when the true rejection probability is 0.50. Using this worst-case probability to determine the required number of replications yields:
+
+$$
+R \geq \frac{0.50(1-0.50)}{0.01^2}
+$$ {#eq-replications}
+
+Accordingly, `r format(n_replications, big.mark = ",")` replications were conducted for each of the `r nrow(condition_grid)` simulation conditions, resulting in `r format(total_fits, big.mark = ",")` regression fits.
+
+The significance level was set to `r alpha`, and the target statistical power was set to `r target_power * 100`%. These criteria provide common reference points for evaluating Type I error control and comparing statistical power across simulation conditions.
+
+#### Estimation and Computational Verification
+
+Regression parameters were estimated using the custom ordinary least squares (OLS) regression function developed in Assignment 04 and stored in `R/regression_functions.R`. OLS estimates regression coefficients by minimizing the sum of squared differences between observed and predicted outcome values.
+
+The regression coefficients are estimated using matrix algebra:
+
+$$
+\hat{\boldsymbol{\beta}} =
+(\mathbf{X}^{\mathsf{T}}\mathbf{X})^{-1}
+\mathbf{X}^{\mathsf{T}}\mathbf{Y}
+$$ {#eq-ols-estimator}
+
+where $\mathbf{X}$ is the design matrix, including an intercept column, and $\mathbf{Y}$ is the outcome vector.
+
+The residual variance is estimated as:
+
+$$
+\hat{\sigma}^2 =
+\frac{\sum_{i=1}^{n}(Y_i-\hat{Y}_i)^2}{n-k}
+$$ {#eq-residual-variance}
+
+where $k$ is the total number of estimated regression coefficients, including the intercept. Under the conventional homoskedastic regression model, the estimated variance-covariance matrix of the regression coefficients is:
+
+$$
+\widehat{\operatorname{Var}}(\hat{\boldsymbol{\beta}})
+=
+\hat{\sigma}^2
+(\mathbf{X}^{\mathsf{T}}\mathbf{X})^{-1}
+$$ {#eq-coefficient-variance}
+
+The standard errors are obtained by taking the square roots of the diagonal elements of this matrix. These standard errors quantify the estimated sampling variability of the regression coefficients.
+
+The custom function, `fit_matrix_reg()`, accepts an outcome vector and a numeric predictor matrix. The intercept column is added internally by the function, so it should not be included in the predictor matrix supplied by the user.
+
+Before conducting the full simulation, the custom regression function was compared against R's built-in `lm()` function using a simulated dataset of 100 observations. Applying both functions to the same dataset allows differences in their results to be attributed to their computational implementations rather than differences in the input data.
+
+Coefficient estimates, standard errors, t-statistics, and p-values were compared using a numerical tolerance of $10^{-8}$. A tolerance is used instead of requiring exact equality because different computational algorithms and floating-point arithmetic may produce negligible numerical differences.
+
+```{r}
+#| label: numerical-verification
+
+set.seed(20261208)
+
+# Generate a dataset with known population parameters
+n_test <- 100
+x1 <- rnorm(n_test)
+x2 <- rnorm(n_test)
+
+y <- beta0 + 0.3 * x1 + beta2 * x2 +
+  rnorm(n_test, mean = 0, sd = sigma)
+
+# Fit the custom and built-in regression models
+fit_custom <- fit_matrix_reg(y, cbind(x1, x2))
+fit_lm <- lm(y ~ x1 + x2)
+
+lm_results <- coef(summary(fit_lm))
+
+# Calculate maximum absolute differences between implementations
+verification <- c(
+  Coefficients = max(abs(
+    as.numeric(fit_custom$coefficients) -
+      lm_results[, 1]
+  )),
+  Standard_Errors = max(abs(
+    fit_custom$standard_errors -
+      lm_results[, 2]
+  )),
+  T_Statistics = max(abs(
+    fit_custom$t_statistics -
+      lm_results[, 3]
+  )),
+  P_Values = max(abs(
+    fit_custom$p_values -
+      lm_results[, 4]
+  ))
+)
+
+# Evaluate numerical equivalence
+tolerance <- 1e-8
+
+verification_results <- data.frame(
+  Statistic = names(verification),
+  Max_Absolute_Difference = as.numeric(verification),
+  Passed = as.numeric(verification) <= tolerance
+)
+
+# Stop execution if any numerical verification check fails
+stopifnot(all(verification_results$Passed))
+
+```
+
+Agreement between the two implementations provides an initial assessment of computational correctness. However, agreement with packaged software does not independently establish statistical accuracy. The latter is evaluated across repeated simulations by comparing estimated quantities with known population parameters and examining standard error calibration, confidence interval coverage, and Type I error control.
+
+A reusable simulation function, `sim_once()`, was developed to generate a dataset, estimate the regression model, and extract the results for the coefficient of interest within each replication. Defining these operations within a function ensures that the same data-generating and estimation procedures are applied consistently across simulation conditions.
+
+Statistical significance was evaluated using a two-sided hypothesis test:
+
+$$
+H_0: \beta_1 = 0
+\qquad \text{versus} \qquad
+H_A: \beta_1 \neq 0
+$$ {#eq-hypothesis-test}
+
+The null hypothesis was rejected when the p-value was less than the significance level of `r alpha`.
+
+A 95% confidence interval was constructed for the estimated coefficient using the t-distribution:
+
+$$
+\hat{\beta}_1 \pm
+t_{1-\alpha/2,n-3}SE(\hat{\beta}_1)
+$$ {#eq-simulation-ci}
+
+The regression model estimates three coefficients, including the intercept, resulting in $n-3$ residual degrees of freedom. Confidence interval coverage was recorded by determining whether the interval contained the known population coefficient.
+
+The function returns one row of results for each replication, including the simulation condition, coefficient estimate, estimated standard error, p-value, statistical significance indicator, confidence interval bounds, and coverage indicator. Retaining these quantities allows multiple aspects of statistical performance to be evaluated without repeating the simulation.
+
+```{r}
+#| label: simulation-function
+
+sim_once <- function(n, beta1, beta0 = 2, beta2 = 0.4,
+                     sigma = 1, alpha = 0.05) {
+  
+  # Generate independent, normally distributed predictors
+  X <- cbind(
+    x1 = rnorm(n),
+    x2 = rnorm(n)
+  )
+  
+  # Generate the outcome using the population model
+  y <- beta0 +
+    beta1 * X[, "x1"] +
+    beta2 * X[, "x2"] +
+    rnorm(n, mean = 0, sd = sigma)
+  
+  # Estimate the regression model using the custom function
+  model <- fit_matrix_reg(y, X)
+  
+  # Extract results for the coefficient of interest
+  estimate <- model$coefficients[2, 1]
+  standard_error <- model$standard_errors[2]
+  p_value <- model$p_values[2]
+  
+  # Construct the regression confidence interval
+  critical_value <- qt(1 - alpha / 2, df = n - 3)
+  
+  ci_lower <- estimate - critical_value * standard_error
+  ci_upper <- estimate + critical_value * standard_error
+  
+  # Store replication-level results
+  data.frame(
+    n = n,
+    beta1 = beta1,
+    estimate = estimate,
+    standard_error = standard_error,
+    p_value = p_value,
+    significant = p_value < alpha,
+    ci_lower = ci_lower,
+    ci_upper = ci_upper,
+    covered = ci_lower <= beta1 & ci_upper >= beta1
+  )
+}
+
+```
+
+The function separates the data-generating process from the repeated execution of the simulation. Its arguments allow sample size, population coefficients, residual variability, and the significance level to be modified without rewriting the underlying estimation procedure.
+
+#### Simulation Evaluation Metrics
+
+Statistical power and Type I error were estimated as the proportion of replications in which the null hypothesis was rejected:
+
+$$
+\hat{p} =
+\frac{1}{R}\sum_{r=1}^{R} I(p_r < \alpha)
+$$ {#eq-rejection-rate}
+
+where $I(\cdot)$ is an indicator function equal to one when the null hypothesis is rejected and zero otherwise.
+
+When $\beta_1=0$, the rejection rate represents the empirical Type I error rate because the null hypothesis is true. When $\beta_1 \neq 0$, the rejection rate represents empirical statistical power because the null hypothesis is false.
+
+Monte Carlo standard errors and 95% Wilson confidence intervals were calculated to quantify uncertainty in the estimated rejection rates. Wilson intervals were selected because they provide more appropriate interval estimates near the boundaries of zero and one than conventional Wald intervals.
+
+Monte Carlo uncertainty should be distinguished from the sampling uncertainty associated with individual regression coefficient estimates. Regression standard errors describe the estimated sampling variability of coefficients within individual datasets, whereas Monte Carlo standard errors describe the precision with which statistical performance is estimated across a finite number of simulation replications.
+
+Adequate statistical power was defined as an empirical power estimate of at least `r target_power * 100`%. A more conservative criterion was also evaluated by identifying conditions for which the lower bound of the Monte Carlo confidence interval was at least `r target_power * 100`%. These criteria identify the minimum tested sample sizes meeting the specified power target rather than the exact minimum sample sizes required.
+
+In addition to statistical power and Type I error, the following metrics were used to evaluate statistical accuracy:
+
+- Parameter bias: the average difference between the estimated coefficient and its known population value.
+- Empirical standard error: the standard deviation of the estimated coefficients across replications.
+- Mean estimated standard error: the average model-based standard error across replications.
+- Standard error ratio: the mean estimated standard error divided by the empirical standard error.
+- Confidence interval coverage: the proportion of replications in which the regression confidence interval contained the known population coefficient.
+
+Parameter bias evaluates whether the estimation procedure systematically overestimates or underestimates the population coefficient. Comparing the mean estimated standard error with the empirical standard error evaluates whether the model-based uncertainty estimates accurately reflect the observed sampling variability. Confidence interval coverage evaluates whether the interval estimation procedure captures the known population coefficient at approximately its nominal rate.
+
+Under the specified simulation conditions, an appropriately functioning estimation procedure is expected to produce approximately unbiased coefficient estimates, standard error ratios close to one, confidence interval coverage close to 95%, and Type I error rates close to the nominal significance level. Evaluating these metrics alongside statistical power helps distinguish a genuine improvement in the ability to detect population associations from an increase in rejection rates caused by poorly calibrated statistical inference.
+
+#### Computational Implementation
+
+Before conducting the final simulation, computational benchmarking was performed to determine whether parallel execution provided a meaningful improvement in computational efficiency. Sequential execution was compared with parallel execution using two and three workers through the `future` and `furrr` packages.
+
+The benchmarking exercise was conducted on a computer with two physical CPU cores and four logical CPU cores. Each execution strategy was evaluated using the complete workload of `r format(total_fits, big.mark = ",")` regression fits to assess computational performance under the conditions of the final investigation.
+
+Each strategy was warmed up before conducting three timed trials to reduce the influence of initialization and first-execution overhead. Median elapsed time was used to summarize computational performance, while the maximum percentage deviation from the median was used to assess timing stability. Deviations of approximately 10% or less were considered acceptable.
+
+Computational speedup and parallel efficiency were calculated as:
+
+$$
+S_k = \frac{T_1}{T_k},
+\qquad
+E_k = \frac{S_k}{k}
+$$ {#eq-computational-efficiency}
+
+where $T_1$ is the median sequential runtime, $T_k$ is the median runtime using $k$ workers, and $k$ is the number of workers.
+
+Amdahl's law provides a theoretical framework for evaluating potential computational speedup:
+
+$$
+S_k = \frac{1}{(1-p)+\frac{p}{k}}
+$$ {#eq-amdahl}
+
+where $p$ is the proportion of the workload that can be parallelized. Under this framework, the sequential portion of the workload limits the potential benefits of parallel execution.
+
+Absolute time savings, timing stability, worker initialization overhead, numerical equivalence, code complexity, and portability were considered when selecting the final execution strategy.
+
+The benchmarking code is retained in the Quarto source for reproducibility but is not automatically evaluated or displayed when rendering the report. Repeating the benchmarking exercise is not necessary to reproduce the statistical findings, and computational performance may vary across computers.
+
+```{r}
+#| label: computational-benchmark
+#| eval: false
+#| echo: false
+
+library(future)
+library(furrr)
+
+# Examine available computational resources
+parallel::detectCores(logical = TRUE)
+parallel::detectCores(logical = FALSE)
+availableCores()
+
+# Create the complete benchmarking workload
+benchmark_grid <- expand.grid(
+  n = sample_sizes,
+  beta1 = effect_sizes,
+  replication = seq_len(n_replications)
+)
+
+# Verify the number of replications per condition
+benchmark_counts <- benchmark_grid %>%
+  count(n, beta1, name = "replications")
+
+stopifnot(
+  nrow(benchmark_grid) == total_fits,
+  nrow(benchmark_counts) == nrow(condition_grid),
+  all(benchmark_counts$replications == n_replications)
+)
+
+# Define a common benchmarking function for all strategies
+run_benchmark <- function(grid) {
+  
+  results <- future_map(
+    seq_len(nrow(grid)),
+    function(i) {
+      
+      sim_once(
+        n = grid$n[i],
+        beta1 = grid$beta1[i],
+        beta0 = beta0,
+        beta2 = beta2,
+        sigma = sigma,
+        alpha = alpha
+      )
+      
+    },
+    .options = furrr_options(seed = 20261208)
+  )
+  
+  bind_rows(results)
+}
+
+# Benchmark sequential execution
+plan(sequential)
+
+# Warm up the computation before recording execution times
+invisible(run_benchmark(benchmark_grid))
+
+sequential_times <- numeric(3)
+
+for (i in seq_len(3)) {
+  sequential_times[i] <- system.time({
+    sequential_results <- run_benchmark(benchmark_grid)
+  })[["elapsed"]]
+}
+
+# Initialize two parallel workers
+startup_2 <- system.time({
+  plan(multisession, workers = 2)
+})[["elapsed"]]
+
+# Warm up the parallel computation
+warmup_2 <- system.time({
+  invisible(run_benchmark(benchmark_grid))
+})[["elapsed"]]
+
+# Benchmark execution using two workers
+parallel_2_times <- numeric(3)
+
+for (i in seq_len(3)) {
+  parallel_2_times[i] <- system.time({
+    parallel_2_results <- run_benchmark(benchmark_grid)
+  })[["elapsed"]]
+}
+
+# Shut down parallel workers before the next configuration
+plan(sequential)
+
+# Initialize three parallel workers
+startup_3 <- system.time({
+  plan(multisession, workers = 3)
+})[["elapsed"]]
+
+# Warm up the parallel computation
+warmup_3 <- system.time({
+  invisible(run_benchmark(benchmark_grid))
+})[["elapsed"]]
+
+# Benchmark execution using three workers
+parallel_3_times <- numeric(3)
+
+for (i in seq_len(3)) {
+  parallel_3_times[i] <- system.time({
+    parallel_3_results <- run_benchmark(benchmark_grid)
+  })[["elapsed"]]
+}
+
+# Restore sequential execution
+plan(sequential)
+
+# Verify that each strategy completed the full workload
+stopifnot(
+  nrow(sequential_results) == total_fits,
+  nrow(parallel_2_results) == total_fits,
+  nrow(parallel_3_results) == total_fits
+)
+
+# Verify numerical equivalence across execution strategies
+rng_verification <- data.frame(
+  Comparison = c(
+    "Sequential vs. 2 workers",
+    "Sequential vs. 3 workers"
+  ),
+  Equivalent = c(
+    isTRUE(all.equal(
+      sequential_results,
+      parallel_2_results,
+      tolerance = 1e-8
+    )),
+    isTRUE(all.equal(
+      sequential_results,
+      parallel_3_results,
+      tolerance = 1e-8
+    ))
+  )
+)
+
+stopifnot(all(rng_verification$Equivalent))
+
+# Combine execution times across strategies and trials
+benchmark_times <- data.frame(
+  Strategy = rep(
+    c("Sequential", "Parallel (2 workers)",
+      "Parallel (3 workers)"),
+    each = 3
+  ),
+  Workers = rep(c(1, 2, 3), each = 3),
+  Trial = rep(seq_len(3), times = 3),
+  Elapsed = c(
+    sequential_times,
+    parallel_2_times,
+    parallel_3_times
+  )
+)
+
+# Summarize computational performance
+benchmark_summary <- benchmark_times %>%
+  group_by(Strategy, Workers) %>%
+  summarise(
+    Median_Time = median(Elapsed),
+    Min_Time = min(Elapsed),
+    Max_Time = max(Elapsed),
+    Max_Deviation_Pct = 100 *
+      max(abs(Elapsed - median(Elapsed))) /
+      median(Elapsed),
+    .groups = "drop"
+  ) %>%
+  arrange(Workers) %>%
+  mutate(
+    Speedup = Median_Time[Workers == 1] / Median_Time,
+    Efficiency_Pct = 100 * Speedup / Workers,
+    Time_Reduction_Pct = 100 * (1 - 1 / Speedup),
+    Stable = Max_Deviation_Pct <= 10,
+    Time_Saved_Sec = Median_Time[Workers == 1] -
+      Median_Time,
+    Setup_Time = c(0, startup_2, startup_3),
+    Total_Time = Median_Time + Setup_Time,
+    Net_Time_Saved_Sec = Total_Time[Workers == 1] -
+      Total_Time
+  )
+
+# Summarize worker setup and warm-up times
+startup_summary <- data.frame(
+  Workers = c(2, 3),
+  Setup_Time = c(startup_2, startup_3),
+  Warmup_Time = c(warmup_2, warmup_3)
+)
+
+# Display benchmarking and verification results
+print(rng_verification)
+print(benchmark_times)
+print(benchmark_summary, width = Inf)
+print(startup_summary)
+
+```
+
+The same simulation function and workload were used across all three execution strategies. Reproducible random number generation was implemented using `furrr_options(seed = 20261208)` so that differences in execution strategy did not change the simulated datasets or statistical results within the benchmarking comparison.
+
+Based on the benchmarking results, sequential execution was retained for the final simulation. Although parallel execution reduced runtime, the absolute time savings were weighed against timing stability, computational dependencies, code complexity, and portability. The final implementation uses conventional R loops rather than the parallel mapping framework.
+
+The outer loop iterates through the combinations of sample size and population effect size, while the inner loop generates the specified number of independent datasets for each condition. A list is allocated before executing the simulation to avoid repeatedly expanding a data frame during each iteration. The replication-level results are subsequently combined into a single data frame.
+
+A fixed random seed is used to support reproducibility when the report is rendered.
+
+```{r}
+#| label: full-simulation
+
+set.seed(20261208)
+
+# Preallocate storage for all simulation replications
+simulation_results <- vector("list", total_fits)
+
+# Initialize the storage index
+index <- 1
+
+# Execute and time the full sequential simulation
+simulation_time <- system.time({
+  
+  # Iterate through simulation conditions
+  for (i in seq_len(nrow(condition_grid))) {
+    
+    # Generate independent replications within each condition
+    for (r in seq_len(n_replications)) {
+      
+      result <- sim_once(
+        n = condition_grid$n[i],
+        beta1 = condition_grid$beta1[i],
+        beta0 = beta0,
+        beta2 = beta2,
+        sigma = sigma,
+        alpha = alpha
+      )
+      
+      # Assign a replication identifier
+      result$replication <- r
+      
+      # Store the replication results
+      simulation_results[[index]] <- result
+      
+      # Advance to the next storage location
+      index <- index + 1
+    }
+  }
+  
+  # Combine replication-level results into a single data frame
+  simulation_results <- bind_rows(simulation_results)
+  rownames(simulation_results) <- NULL
+})
+
+```
+
+The resulting dataset contains one row per simulation replication, allowing statistical performance to be summarized separately for each combination of sample size and population effect size.
+
+Before summarizing the results, computational integrity checks are conducted to verify that all planned simulation conditions and replications are represented, recorded statistics are valid, and statistical decisions are internally consistent. The `stopifnot()` function terminates execution if any required condition is not satisfied, preventing incomplete or invalid simulation results from being used in subsequent analyses.
+
+```{r}
+#| label: simulation-integrity
+#| echo: false
+
+# Verify dataset dimensions and validity of recorded statistics
+stopifnot(
+  nrow(simulation_results) == total_fits,
+  ncol(simulation_results) == 10,
+  !anyNA(simulation_results),
+  all(is.finite(simulation_results$estimate)),
+  all(is.finite(simulation_results$standard_error)),
+  all(simulation_results$standard_error > 0),
+  all(simulation_results$p_value >= 0 &
+        simulation_results$p_value <= 1),
+  all(is.finite(simulation_results$ci_lower)),
+  all(is.finite(simulation_results$ci_upper)),
+  all(simulation_results$ci_lower <=
+        simulation_results$ci_upper),
+  all(simulation_results$significant ==
+        (simulation_results$p_value < alpha))
+)
+
+# Count total and unique replications within each condition
+simulation_counts <- simulation_results %>%
+  group_by(n, beta1) %>%
+  summarise(
+    replications = n(),
+    unique_replications = n_distinct(replication),
+    .groups = "drop"
+  )
+
+# Verify that every planned simulation condition is represented
+observed_conditions <- simulation_counts %>%
+  select(n, beta1)
+
+stopifnot(
+  nrow(simulation_counts) == nrow(condition_grid),
+  nrow(anti_join(
+    condition_grid,
+    observed_conditions,
+    by = c("n", "beta1")
+  )) == 0,
+  all(simulation_counts$replications == n_replications),
+  all(simulation_counts$unique_replications ==
+        n_replications),
+  all(simulation_results$replication %in%
+        seq_len(n_replications))
+)
+
+# Verify confidence interval coverage indicators
+stopifnot(
+  all(simulation_results$covered ==
+        (simulation_results$ci_lower <=
+           simulation_results$beta1 &
+           simulation_results$ci_upper >=
+           simulation_results$beta1))
+)
+
+# Isolate conditions in which the null hypothesis is true
+null_results <- simulation_results %>%
+  filter(beta1 == 0)
+
+# Verify consistency between hypothesis tests and intervals
+stopifnot(
+  all(null_results$significant == !null_results$covered)
+)
+
+# Record successful completion of integrity checks
+simulation_checks_passed <- TRUE
+
+```
+
+For conditions in which the population coefficient is zero, rejecting the two-sided null hypothesis at the specified significance level should be equivalent to constructing a corresponding confidence interval that excludes zero. This relationship provides an additional internal consistency check between hypothesis testing and interval estimation.
+
+Although these checks establish computational completeness and internal consistency, they do not independently establish statistical accuracy. Statistical accuracy is evaluated separately using the known population parameters and the performance metrics described previously.
+
+The replication-level simulation results are saved as an RDS file to facilitate subsequent inspection and provide access to the underlying simulation output independently of the rendered report.
+
+```{r}
+#| label: save-simulation-results
+#| echo: false
+
+# Create the output directory if it does not already exist
+dir.create("output", showWarnings = FALSE)
+
+# Save the replication-level simulation dataset
+saveRDS(
+  simulation_results,
+  "output/simulation_results.rds"
+)
+
+# Verify that the output file was created
+stopifnot(
+  file.exists("output/simulation_results.rds")
+)
+
+```
+
+The report generates the simulation results directly from the analysis code rather than relying on previously saved output files. Consequently, the saved dataset is an additional analytical product rather than a prerequisite for rendering the report.
+
+To adapt the simulation to another investigation, the reader can modify the sample sizes, population effect sizes, fixed population parameters, significance level, power target, and desired Monte Carlo precision in the initial configuration. Alternative predictor distributions, predictor correlations, or residual distributions would require modifications to the data-generating process within `sim_once()`. Changes to the number of predictors would also require corresponding modifications to the model specification, coefficient extraction, and residual degrees of freedom.
+
+The simulation findings are therefore interpreted in relation to the specified population conditions rather than as universal properties of multiple linear regression.
+
+### Multiple Imputation {#sec-imputation-methods}
+
+Missing values in standardized stress and performance were addressed using multiple imputation by chained equations (MICE). Restricting the regression analysis to complete cases would exclude observations with missing values in either variable, reducing the available sample size and potentially introducing bias if complete observations differ systematically from incomplete observations. Multiple imputation instead uses available information to generate multiple plausible replacements for missing values while retaining the original observations.
+
+MICE iteratively estimates conditional imputation models for incomplete variables using information from other variables in the dataset. When multiple variables contain missing values, their imputation models are updated sequentially, allowing each incomplete variable to be imputed using the current values of the other variables.
+
+Multiple imputation was conducted under a missing-at-random (MAR) working assumption. Under MAR, the probability of missingness may depend on observed information but does not depend on the missing values themselves after conditioning on the observed information. The exploratory missingness analysis provides information about potential associations between missingness and observed variables but cannot establish whether the MAR assumption holds.
+
+Predictive mean matching (PMM) was selected for both incomplete variables because they are continuous and PMM can accommodate nonnormal distributions without requiring normally distributed imputed values. PMM identifies observed cases with predicted values similar to those of cases with missing values and randomly selects an observed donor value. This approach preserves the observed measurement scale and avoids extrapolating beyond the observed values.
+
+The imputation model includes standardized stress, performance, treatment group membership, and three auxiliary variables: time of day, SES, and GPA. Including the outcome and both primary predictors helps preserve relationships relevant to the subsequent regression analysis. Auxiliary variables provide additional information that may help predict missing values or account for associations with missingness.
+
+The observation identifier is excluded because it labels observations rather than measures a substantive characteristic. The original stress variable is also excluded because it is a deterministic transformation of standardized stress and would introduce redundant information.
+
+```{r}
+#| label: tbl-imputation-predictors
+#| tbl-cap: "Predictor matrix for multiple imputation."
+
+# Select variables for multiple imputation
+imputation_data <- data_prepared %>%
+  select(stress_z, performance, tx, time_of_day, ses, gpa)
+
+# Define imputation parameters
+n_imputations <- 50
+n_iterations <- 20
+n_donors <- 5
+
+imputation_seed <- 20261208
+selection_seed <- 202612080
+
+# Specify imputation methods
+imputation_methods <- make.method(imputation_data)
+imputation_methods[] <- ""
+imputation_methods[c("stress_z", "performance")] <- "pmm"
+
+# Specify predictors for each incomplete variable
+predictor_matrix <- make.predictorMatrix(imputation_data)
+predictor_matrix[,] <- 0
+
+predictor_matrix["stress_z",
+                 c("performance", "tx", "time_of_day", "ses", "gpa")
+] <- 1
+
+predictor_matrix["performance",
+                 c("stress_z", "tx", "time_of_day", "ses", "gpa")
+] <- 1
+
+kable(
+  predictor_matrix
+)
+
+```
+
+The imputation method vector specifies which variables require imputation and which method is used for each variable. Empty entries indicate that no imputation is performed for the corresponding variable. See @tbl-imputation-predictors.
+
+In the predictor matrix, rows represent variables being imputed and columns represent variables used to predict missing values. A value of one indicates inclusion in the corresponding imputation model, whereas zero indicates exclusion. Standardized stress and performance serve as predictors of one another, while the remaining variables provide observed information for both imputation models.
+
+A total of `r n_imputations` imputations were specified to satisfy the assignment requirement and generate multiple plausible completed datasets. Each imputation chain was run for `r n_iterations` iterations to allow the iterative procedure to stabilize. The adequacy of this iteration count was subsequently evaluated using trace plots.
+
+A donor pool of `r n_donors` observations was specified for PMM to balance similarity between predicted values and variability in donor selection. A fixed random seed was used to support reproducibility.
+
+```{r}
+#| label: run-imputation
+
+# Conduct multiple imputation
+imputation_time <- system.time({
+  imputed_data <- mice(
+    data = imputation_data,
+    m = n_imputations,
+    maxit = n_iterations,
+    method = imputation_methods,
+    predictorMatrix = predictor_matrix,
+    donors = n_donors,
+    seed = imputation_seed,
+    printFlag = FALSE
+  )
+})
+
+# Verify imputation completion
+stopifnot(
+  imputed_data$m == n_imputations,
+  imputed_data$iteration == n_iterations,
+  identical(imputed_data$method, imputation_methods),
+  all(imputed_data$predictorMatrix == predictor_matrix),
+  !anyNA(imputed_data$imp$stress_z),
+  !anyNA(imputed_data$imp$performance)
+)
+
+```
+
+The computational checks verify that the requested number of imputations and iterations were completed, the specified imputation methods and predictor matrix were retained, and replacement values were generated for all missing stress and performance values.
+
+Imputation quality was evaluated using several complementary diagnostic procedures:
+
+- Logged imputation events were examined to identify potential computational or modeling problems encountered during imputation.
+- Trace plots of imputed means and standard deviations were examined for persistent trends, systematic separation, and stability across iterations.
+- Density plots and descriptive statistics were used to compare observed and imputed distributions and identify potentially implausible values or distributional discrepancies.
+- Imputed values were checked against observed donor values to verify consistency with the PMM procedure.
+
+Observed and imputed distributions are not necessarily expected to be identical because observations with missing values may differ systematically from observations with observed values. These diagnostics evaluate computational stability and the plausibility of the generated values but cannot establish the validity of the MAR assumption or guarantee unbiased estimates.
+
+Following diagnostic evaluation, one completed dataset was randomly selected from the available imputations using a separate fixed seed, as required by the assignment. Random selection avoids choosing a completed dataset based on its characteristics or subsequent regression results.
+
+The selected dataset was reconstructed to include the original observation identifiers, stress values expressed in their original units, and indicators identifying originally missing values. Additional checks verified that all observations and originally observed values were preserved and that no missing values remained.
+
+Stress was not restandardized after imputation because the original observed mean and standard deviation define the reference scale used throughout the investigation.
+
+Conventional multiple imputation combines parameter estimates and uncertainty estimates across completed datasets using Rubin's rules. Because the assignment requires selecting a single completed dataset, the subsequent regression analysis is conditional on that dataset. Consequently, neither the conventional nor the bootstrap standard errors fully incorporate between-imputation uncertainty.
+
+To apply this procedure to another dataset, the reader would identify the variables requiring imputation, select imputation methods appropriate to their measurement characteristics, specify relevant predictors and auxiliary variables, and modify the predictor matrix accordingly. The number of imputations, iterations, and donors should be selected in relation to the analytical objectives and evaluated using appropriate diagnostics rather than treated as universally applicable settings.
+
+### Regression Analysis {#sec-regression-methods}
+
+Ordinary least squares (OLS) regression was used to examine the associations between standardized stress, treatment group membership, and performance. The regression model was specified as:
+
+$$
+Y_i = \beta_0 + \beta_1 Stress_{zi} + \beta_2 Treatment_i + \epsilon_i
+$$ {#eq-empirical-model}
+
+where $Y_i$ represents performance for observation $i$, $Stress_{zi}$ represents standardized stress, and $Treatment_i$ indicates treatment group membership (0 = control, 1 = treatment).
+
+The model includes two predictors to maintain consistency with the general regression framework examined in the simulation. An additive specification was selected because the investigation focuses on the adjusted associations of stress and treatment group membership with performance rather than whether the association between stress and performance differs across treatment groups. Accordingly, the model assumes a common stress slope across treatment groups.
+
+The regression coefficients are interpreted as follows:
+
+- $\beta_0$: expected performance for the control group at the mean of the originally observed stress values.
+- $\beta_1$: expected difference in performance associated with a one-standard-deviation increase in stress, holding treatment group membership constant.
+- $\beta_2$: expected difference in performance between the treatment and control groups, holding stress constant.
+
+Because stress was standardized but performance was not, the regression coefficients are expressed in the original measurement units of performance.
+
+The model was estimated using R's `lm()` function, which provides an established implementation of OLS regression and facilitates the extraction of coefficient estimates, standard errors, confidence intervals, model fit statistics, and diagnostic information. The coefficient of determination ($R^2$) and adjusted $R^2$ were used to describe the proportion of observed outcome variability accounted for by the model, with adjusted $R^2$ accounting for the number of predictors relative to the sample size.
+
+Conventional (naive) standard errors were calculated using the model-based variance-covariance estimator described in the Statistical Power Analysis subsection. This estimator assumes constant error variance, and conventional regression inference relies on additional assumptions concerning the model specification and independence of observations. Normally distributed errors support exact t-based inference under the classical regression model.
+
+Residual diagnostic plots were examined to assess the plausibility of these assumptions and identify observations that may disproportionately influence the estimated regression model:
+
+- Residuals-versus-fitted plot: evaluates potential nonlinear patterns and changes in residual variability across fitted values.
+- Normal Q-Q plot: evaluates departures from residual normality.
+- Scale-location plot: evaluates whether residual variability is approximately constant across fitted values.
+- Residuals-versus-leverage plot: identifies observations that may have substantial influence on the estimated regression model.
+
+These diagnostic plots provide evidence regarding potential departures from model assumptions but cannot establish that all assumptions are satisfied. In particular, independence depends on the sampling procedure and study design and cannot be established using these plots alone.
+
+To examine the sensitivity of estimated uncertainty to the standard error estimation method, nonparametric case resampling was used to calculate bootstrap standard errors. Unlike the Monte Carlo simulation, which generates new datasets from a specified population model, the bootstrap generates repeated samples from the available empirical dataset.
+
+Entire observations were sampled with replacement from the selected completed dataset, with each bootstrap sample containing the same number of observations as the original analytic dataset. Resampling entire observations preserves the observed relationships among variables within each sampled record.
+
+The regression model was re-estimated for each bootstrap sample, and the resulting coefficient estimates were retained. The bootstrap standard error for each coefficient was calculated as the standard deviation of its estimates across bootstrap replications:
+
+$$
+SE_{\text{boot}}(\hat{\beta}_j) =
+\sqrt{
+\frac{1}{B-1}
+\sum_{b=1}^{B}
+\left(\hat{\beta}_{j}^{*(b)} -
+\bar{\beta}_{j}^{*}\right)^2
+}
+$$ {#eq-bootstrap-se}
+
+where $B$ is the number of bootstrap replications, $\hat{\beta}_{j}^{*(b)}$ is the estimated coefficient from bootstrap replication $b$, and $\bar{\beta}_{j}^{*}$ is the mean of the bootstrap coefficient estimates.
+
+The variability of the coefficient estimates across bootstrap samples provides an empirical approximation of their sampling variability. Case resampling does not require constant error variance or normally distributed errors to estimate this variability, although the procedure assumes that observations are independently and identically distributed.
+
+```{r}
+#| label: regression-configuration
+
+# Define regression analysis parameters
+regression_formula <- performance ~ stress_z + tx
+regression_alpha <- 0.05
+n_bootstrap <- 2500
+bootstrap_seed <- 20261208
+regression_tolerance <- 1e-8
+
+```
+
+A total of `r format(n_bootstrap, big.mark = ",")` bootstrap replications were specified to provide a reasonably stable estimate of coefficient variability while maintaining computational feasibility. A fixed random seed was used to support reproducibility.
+
+Conventional confidence intervals were calculated using the t-distribution:
+
+$$
+\hat{\beta}_j \pm
+t_{1-\alpha/2,n-k}SE_{\text{naive}}(\hat{\beta}_j)
+$$ {#eq-ols-ci}
+
+where $k$ is the number of estimated regression coefficients, including the intercept.
+
+Bootstrap-based confidence intervals were calculated using a normal approximation:
+
+$$
+\hat{\beta}_j \pm
+z_{1-\alpha/2}SE_{\text{boot}}(\hat{\beta}_j)
+$$ {#eq-bootstrap-ci}
+
+Both approaches used a confidence level of `r 100 * (1 - regression_alpha)`%. The bootstrap-based intervals use the estimated variability of the bootstrap coefficients rather than the conventional model-based standard errors. These intervals rely on an approximate normal sampling distribution of the coefficient estimator and are distinct from percentile or bias-corrected bootstrap intervals.
+
+The conventional and bootstrap approaches were compared using the magnitude of their standard errors, the corresponding confidence intervals, and whether the intervals excluded zero. Because both approaches use the same analytic dataset and regression specification, differences reflect the uncertainty estimation procedures rather than changes in the fitted model or coefficient estimates.
+
+This comparison evaluates the sensitivity of statistical conclusions to the method used to estimate uncertainty. It does not establish which method provides more accurate uncertainty estimates because the true population parameters and sampling distributions are unknown for the empirical data.
+
+To verify computational correctness, the regression coefficients and conventional standard errors obtained from `lm()` were compared with those obtained from the custom matrix-based regression function developed in Assignment 04. The outcome vector and predictor matrix were extracted from the fitted regression model to ensure that both implementations used identical observations and predictor coding. Numerical agreement was evaluated using an absolute tolerance of `r format(regression_tolerance, scientific = TRUE)`.
+
+The fitted regression relationships were visualized by generating predicted performance values across the observed range of standardized stress in the completed dataset for each treatment group. Conventional pointwise confidence intervals were included to communicate uncertainty in the estimated mean performance rather than variability in individual performance outcomes.
+
+All regression analyses were conducted using the randomly selected completed dataset from the multiple imputation procedure. Consequently, the reported standard errors and confidence intervals are conditional on this dataset and do not incorporate between-imputation uncertainty.
+
+Regression coefficients are interpreted as adjusted associations rather than causal effects because the treatment assignment mechanism and broader study design are not known.
+
+To apply this procedure to another dataset, the reader would modify the regression formula to identify the relevant outcome and predictors, ensure that categorical predictors are appropriately coded, and specify the desired confidence level and number of bootstrap replications. The model specification, diagnostic evaluation, and resampling strategy should reflect the characteristics of the new dataset and its underlying study design. For example, clustered or dependent observations may require an alternative resampling procedure rather than independently resampling individual records.
+
+## Results {#sec-results}
+
+The results are organized according to the two analytical components of the investigation. First, the simulation results are presented to evaluate computational correctness, statistical power, Type I error, and statistical accuracy across the specified population conditions. Second, the empirical results are presented, beginning with descriptive statistics and missing-data patterns, followed by multiple imputation diagnostics and regression estimates. The empirical regression results emphasize the magnitude and uncertainty of the estimated associations and the sensitivity of statistical conclusions to the standard error estimation method.
+
+### Statistical Power Analysis {#sec-power-results}
+
+#### Computational Verification and Performance
+
+Before examining statistical performance, the computational implementation was evaluated for numerical agreement with packaged software, computational efficiency, and simulation completeness. These evaluations establish the integrity of the simulation results used in the subsequent analyses.
+
+```{r}
+#| label: tbl-simulation-verification
+#| tbl-cap: "Numerical verification of the custom regression function."
+
+# Display maximum absolute differences between implementations
+kable(
+  verification_results %>%
+    mutate(
+      Max_Absolute_Difference = formatC(
+        Max_Absolute_Difference,
+        format = "e",
+        digits = 3
+      )
+    ),
+  col.names = c(
+    "Statistic",
+    "Maximum Absolute Difference",
+    "Passed"
+  )
+)
+
+```
+
+All `r nrow(verification_results)` numerical verification checks passed using the specified tolerance of `r format(tolerance, scientific = TRUE)`. The largest absolute difference between the custom regression function and R's built-in regression function was `r format(max(verification_results$Max_Absolute_Difference), scientific = TRUE, digits = 3)`. These results establish numerical agreement between the two implementations for the simulated test dataset. See @tbl-simulation-verification.
+
+Computational benchmarking results recorded during project development were examined to inform the selection of the final simulation execution strategy. Each timed trial evaluated the complete simulation workload. These historical measurements reflect the computational environment used during development rather than the environment in which the report is currently rendered.
+
+```{r}
+#| label: tbl-benchmark
+#| tbl-cap: "Recorded computational performance and timing stability."
+#| echo: false
+
+# Reconstruct the recorded development-stage execution times
+benchmark_times <- data.frame(
+  Strategy = rep(
+    c("Sequential", "Parallel (2 workers)",
+      "Parallel (3 workers)"),
+    each = 3
+  ),
+  Workers = rep(c(1, 2, 3), each = 3),
+  Trial = rep(seq_len(3), times = 3),
+  Elapsed = c(
+    118.89, 118.10, 119.20,
+    76.58, 73.53, 78.57,
+    50.67, 29.83, 29.23
+  )
+)
+
+# Record worker initialization and warm-up times
+startup_summary <- data.frame(
+  Workers = c(2, 3),
+  Setup_Time = c(0.81, 1.25),
+  Warmup_Time = c(79.01, 55.53)
+)
+
+# Record numerical equivalence checks from benchmarking
+rng_verification <- data.frame(
+  Comparison = c(
+    "Sequential vs. 2 workers",
+    "Sequential vs. 3 workers"
+  ),
+  Equivalent = c(TRUE, TRUE)
+)
+
+# Summarize runtime and timing stability
+benchmark_summary <- benchmark_times %>%
+  group_by(Strategy, Workers) %>%
+  summarise(
+    Median_Time = median(Elapsed),
+    Min_Time = min(Elapsed),
+    Max_Time = max(Elapsed),
+    Max_Deviation_Pct = 100 *
+      max(abs(Elapsed - median(Elapsed))) /
+      median(Elapsed),
+    .groups = "drop"
+  ) %>%
+  arrange(Workers) %>%
+  mutate(
+    Speedup = Median_Time[Workers == 1] / Median_Time,
+    Efficiency_Pct = 100 * Speedup / Workers,
+    Time_Reduction_Pct = 100 * (1 - 1 / Speedup),
+    Stable = Max_Deviation_Pct <= 10,
+    Time_Saved_Sec = Median_Time[Workers == 1] -
+      Median_Time,
+    Setup_Time = c(0, startup_summary$Setup_Time),
+    Total_Time = Median_Time + Setup_Time,
+    Net_Time_Saved_Sec = Total_Time[Workers == 1] -
+      Total_Time
+  )
+
+# Display recorded execution times by trial
+benchmark_trial_table <- benchmark_times %>%
+  select(Strategy, Trial, Elapsed) %>%
+  tidyr::pivot_wider(
+    names_from = Trial,
+    values_from = Elapsed,
+    names_prefix = "Trial "
+  )
+
+# Display computational performance and timing stability
+kable(
+  benchmark_summary %>%
+    select(
+      Workers,
+      Median_Time,
+      Max_Deviation_Pct,
+      Speedup,
+      Efficiency_Pct,
+      Stable
+    ),
+  col.names = c(
+    "Workers",
+    "Median (s)",
+    "Deviation (%)",
+    "Speedup",
+    "Efficiency (%)",
+    "Stable"
+  ),
+  digits = 2
+)  
+```
+
+The sequential and two-worker configurations satisfied the timing stability criterion. The two-worker configuration reduced median runtime by `r round(benchmark_summary$Time_Reduction_Pct[benchmark_summary$Workers == 2], 1)`%, corresponding to approximately `r round(benchmark_summary$Net_Time_Saved_Sec[benchmark_summary$Workers == 2], 1)` seconds of time savings after accounting for worker initialization but excluding warm-up time. See @tbl-benchmark.
+
+Although the three-worker configuration produced the shortest median runtime, its maximum deviation of `r round(benchmark_summary$Max_Deviation_Pct[benchmark_summary$Workers == 3], 1)`% indicates substantial timing variability. Its apparent superlinear speedup should therefore be interpreted cautiously rather than treated as a reliable improvement in computational efficiency.
+
+Numerical equivalence was established across the three benchmarking strategies. Despite the computational benefits of parallelization, sequential execution was retained because of the relatively modest absolute time savings associated with the stable two-worker configuration, reduced package dependencies, code simplicity, and portability.
+
+The final sequential implementation using conventional R loops completed in 70.08 seconds during development and `r round(simulation_time[["elapsed"]], 2)` seconds when rendering this report. These runtimes are descriptive rather than directly comparable to the controlled benchmarking results because the final implementation differs in its iteration structure and random number generation procedure.
+
+```{r}
+#| label: simulation-completion-results
+#| echo: false
+
+# Summarize the completed simulation and verification checks
+simulation_completion <- data.frame(
+  Criterion = c(
+    "Simulation conditions",
+    "Total regression fits",
+    "Minimum replications per condition",
+    "Maximum replications per condition",
+    "Minimum unique replications per condition",
+    "Integrity checks passed"
+  ),
+  Observed = c(
+    nrow(simulation_counts),
+    nrow(simulation_results),
+    min(simulation_counts$replications),
+    max(simulation_counts$replications),
+    min(simulation_counts$unique_replications),
+    ifelse(simulation_checks_passed, "Yes", "No")
+  )
+)
+
+```
+
+The final simulation successfully completed `r format(nrow(simulation_results), big.mark = ",")` regression fits across `r nrow(simulation_counts)` conditions. Each condition contained the intended `r format(n_replications, big.mark = ",")` unique replications, and all computational integrity checks passed. These results establish that the complete planned simulation workload was available for evaluating statistical performance.
+
+#### Statistical Power
+
+Statistical power was evaluated across the nonzero population effect conditions to examine how the probability of detecting a population association changes with sample size and effect magnitude. The estimated rejection rates and their Monte Carlo confidence intervals provide evidence regarding both statistical power and the precision of the simulation estimates.\
+
+```{r}
+#| label: tbl-power
+#| tbl-cap: "Estimated statistical power and Monte Carlo uncertainty."
+
+# Calculate rejection rates and statistical accuracy metrics
+power_results <- simulation_results %>%
+  group_by(n, beta1) %>%
+  summarise(
+    replications = n(),
+    rejections = sum(significant),
+    rejection_rate = mean(significant),
+    mcse = sqrt(
+      rejection_rate * (1 - rejection_rate) /
+        replications
+    ),
+    mean_estimate = mean(estimate),
+    bias = mean(estimate - beta1),
+    empirical_se = sd(estimate),
+    mean_estimated_se = mean(standard_error),
+    se_ratio = mean_estimated_se / empirical_se,
+    coverage = mean(covered),
+    .groups = "drop"
+  )
+
+# Obtain the critical value for Monte Carlo confidence intervals
+z <- qnorm(0.975)
+
+# Calculate Wilson confidence intervals for rejection rates
+power_results <- power_results %>%
+  mutate(
+    denominator = 1 + z^2 / replications,
+    center = (
+      rejection_rate + z^2 / (2 * replications)
+    ) / denominator,
+    half_width = z * sqrt(
+      rejection_rate * (1 - rejection_rate) /
+        replications +
+        z^2 / (4 * replications^2)
+    ) / denominator,
+    lower = pmax(0, center - half_width),
+    upper = pmin(1, center + half_width)
+  ) %>%
+  select(-denominator, -center, -half_width)
+
+# Verify confidence interval bounds and Monte Carlo precision
+stopifnot(
+  all(power_results$lower >= 0),
+  all(power_results$upper <= 1),
+  all(power_results$lower <=
+        power_results$rejection_rate + 1e-12),
+  all(power_results$upper >=
+        power_results$rejection_rate - 1e-12),
+  all(power_results$mcse <= target_mcse + 1e-12)
+)
+
+# Retain rejection rate results for subsequent analysis and export
+power_table <- power_results %>%
+  select(
+    n, beta1, replications, rejections,
+    rejection_rate, mcse, lower, upper
+  )
+
+# Display power estimates for nonzero population effects
+kable(
+  power_table %>%
+    filter(beta1 != 0) %>%
+    select(
+      n, beta1, rejection_rate, mcse, lower, upper
+    ),
+  col.names = c(
+    "Sample Size", "Effect", "Power",
+    "MCSE", "95% CI Lower", "95% CI Upper"
+  ),
+  digits = 4
+)
+
+```
+
+The maximum observed Monte Carlo standard error across the simulation conditions was `r round(max(power_results$mcse), 4)`, satisfying the predetermined precision criterion of `r target_mcse`. The Wilson confidence intervals provide additional information about the uncertainty associated with the estimated rejection rates. See @tbl-power.
+
+```{r}
+#| label: tbl-power-thresholds
+#| tbl-cap: "Minimum tested sample sizes meeting power criteria."
+
+# Identify the smallest tested sample sizes meeting each criterion
+power_thresholds <- power_results %>%
+  filter(beta1 != 0) %>%
+  group_by(beta1) %>%
+  summarise(
+    min_n_80 = if (any(rejection_rate >= target_power)) {
+      min(n[rejection_rate >= target_power])
+    } else {
+      NA_real_
+    },
+    min_n_80_lower = if (any(lower >= target_power)) {
+      min(n[lower >= target_power])
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+
+kable(
+  power_thresholds,
+  col.names = c(
+    "Population Effect",
+    "Power >= 80%",
+    "Lower CI >= 80%"
+  )
+)
+
+```
+
+See @tbl-power-thresholds.
+
+```{r}
+#| label: fig-power
+#| fig-cap: "Estimated statistical power by sample size and population effect magnitude. Error bars represent 95% Monte Carlo confidence intervals."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: "100%"
+#| fig-align: center
+
+# Visualize power across sample sizes and nonzero effects
+power_plot <- power_results %>%
+  filter(beta1 != 0) %>%
+  mutate(
+    effect = factor(
+      beta1,
+      levels = c(0.1, 0.3),
+      labels = c(
+        "Small effect (0.10)",
+        "Medium effect (0.30)"
+      )
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = n,
+      y = rejection_rate,
+      color = effect,
+      linetype = effect,
+      group = effect
+    )
+  ) +
+  geom_hline(
+    yintercept = target_power,
+    linetype = "dashed",
+    color = "gray40"
+  ) +
+  geom_line() +
+  geom_point(size = 2.5) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    width = 15
+  ) +
+  scale_color_manual(values = c("Small effect (0.10)" = "steelblue",
+                                "Medium effect (0.30)" = "orange")) +
+  scale_x_continuous(breaks = sample_sizes) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.2),
+    labels = scales::label_percent()
+  ) +
+  labs(
+    title = "Statistical Power by Sample Size and Effect Size",
+    x = "Sample Size",
+    y = "Empirical Power",
+    color = "Population Effect",
+    linetype = "Population Effect",
+    caption = paste(
+      "Error bars represent 95% Monte Carlo",
+      "confidence intervals."
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  ) +
+  theme(legend.position = "bottom")
+
+print(power_plot)
+
+```
+
+Statistical power increased with both sample size and population effect magnitude across the simulated conditions. At a sample size of 100, estimated power was `r scales::percent(power_results$rejection_rate[power_results$n == 100 & power_results$beta1 == 0.1], accuracy = 0.01)` for the small population effect and `r scales::percent(power_results$rejection_rate[power_results$n == 100 & power_results$beta1 == 0.3], accuracy = 0.01)` for the medium population effect. Thus, at the same sample size, the probability of detecting a population association differed substantially depending on its magnitude. See @fig-power.
+
+For the small effect ($\beta_1=0.10$), the smallest tested sample size achieving the 80% power target was `r format(power_thresholds$min_n_80[power_thresholds$beta1 == 0.1], big.mark = ",")`, with estimated power of `r scales::percent(power_results$rejection_rate[power_results$n == power_thresholds$min_n_80[power_thresholds$beta1 == 0.1] & power_results$beta1 == 0.1], accuracy = 0.01)`. For the medium effect ($\beta_1=0.30$), the smallest tested sample size achieving the target was `r power_thresholds$min_n_80[power_thresholds$beta1 == 0.3]`, with estimated power of `r scales::percent(power_results$rejection_rate[power_results$n == power_thresholds$min_n_80[power_thresholds$beta1 == 0.3] & power_results$beta1 == 0.3], accuracy = 0.01)`.
+
+The minimum tested sample sizes remained unchanged when applying the more conservative criterion requiring the lower Monte Carlo confidence bound to meet the power target. These results provide evidence that the estimated power exceeded the target beyond the uncertainty associated with the finite number of simulation replications.
+
+For the medium effect, all replications rejected the null hypothesis at sample sizes of `r paste(power_results$n[power_results$beta1 == 0.3 & power_results$rejection_rate == 1], collapse = ", ")`. However, observing a rejection rate of 100% across a finite number of replications does not establish that the underlying statistical power is exactly 100%.
+
+The findings illustrate why a statistically nonsignificant result should not automatically be interpreted as evidence that a population association does not exist. For example, at a sample size of 100, approximately `r scales::percent(1 - power_results$rejection_rate[power_results$n == 100 & power_results$beta1 == 0.1], accuracy = 0.1)` of the simulated datasets failed to detect the known small population effect.
+
+These findings are conditional on the specified data-generating process. The identified sample sizes represent the minimum tested sample sizes meeting the power criteria rather than exact sample size requirements or universal recommendations for multiple linear regression.
+
+#### Type I Error
+
+The null-effect conditions were examined to determine whether the increases in statistical power observed for nonzero population effects were accompanied by inflated rejection rates when no population association existed for the predictor of interest. Under the null conditions, the empirical rejection rate represents the Type I error rate.
+
+```{r}
+#| label: tbl-type1-error
+#| tbl-cap: "Empirical Type I error rates under null conditions."
+
+# Isolate null conditions and evaluate Type I error control
+type1_results <- power_results %>%
+  filter(beta1 == 0) %>%
+  mutate(
+    nominal_alpha = alpha,
+    difference = rejection_rate - nominal_alpha,
+    nominal_in_interval =
+      lower <= nominal_alpha &
+      upper >= nominal_alpha
+  ) %>%
+  select(
+    n, replications, rejections,
+    rejection_rate, nominal_alpha,
+    difference, mcse, lower, upper,
+    nominal_in_interval
+  )
+
+# Display empirical Type I error and Monte Carlo uncertainty
+kable(
+  type1_results %>%
+    select(
+      n, rejection_rate, mcse,
+      lower, upper, nominal_in_interval
+    ),
+  col.names = c(
+    "Sample Size", "Type I Error", "MCSE",
+    "95% CI Lower", "95% CI Upper",
+    "Contains Alpha"
+  ),
+  digits = 4
+)
+
+```
+
+See @tbl-type1-error.
+
+```{r}
+#| label: fig-type1-error
+#| fig-cap: "Empirical Type I error rates across sample sizes under the null-effect condition. Error bars represent 95% Monte Carlo confidence intervals."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: "100%"
+#| fig-align: center
+
+# Visualize Type I error relative to the nominal significance level
+type1_plot <- ggplot(
+  type1_results,
+  aes(x = n, y = rejection_rate)
+) +
+  geom_hline(
+    yintercept = alpha,
+    linetype = "dashed",
+    color = "gray40"
+  ) +
+  geom_line(color = "steelblue") +
+  geom_point(size = 2.5, color = "steelblue") +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    width = 15,
+    color = "steelblue"
+  ) +
+  scale_x_continuous(breaks = sample_sizes) +
+  scale_y_continuous(
+    labels = scales::label_percent()
+  ) +
+  expand_limits(y = 0) +
+  labs(
+    title = "Empirical Type I Error by Sample Size",
+    x = "Sample Size",
+    y = "Empirical Type I Error Rate",
+    caption = paste(
+      "Error bars represent 95% Monte Carlo",
+      "confidence intervals."
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  )
+
+print(type1_plot)
+
+```
+
+Empirical Type I error rates ranged from `r scales::percent(min(type1_results$rejection_rate), accuracy = 0.01)` to `r scales::percent(max(type1_results$rejection_rate), accuracy = 0.01)` across the tested sample sizes. The nominal significance level of `r scales::percent(alpha)` was contained within `r sum(type1_results$nominal_in_interval)` of the `r nrow(type1_results)` Monte Carlo confidence intervals. See @fig-type1-error.
+
+Although the estimated rejection rates varied across sample sizes, the observed differences from the nominal significance level were consistent with Monte Carlo sampling variability. There was no clear evidence of systematic Type I error inflation or excessively conservative inference under the simulated null conditions.
+
+Together with the statistical power results, these findings indicate that the increased probability of detecting nonzero population effects was not accompanied by evidence of inflated false-positive rates under the corresponding null conditions.
+
+#### Statistical Accuracy
+
+The accuracy of the regression estimation procedure was evaluated across all simulation conditions by examining parameter bias, standard error calibration, and confidence interval coverage. Because the population parameters were known, these evaluations provide evidence regarding statistical performance beyond numerical agreement with packaged software.
+
+```{r}
+#| label: tbl-statistical-accuracy
+#| tbl-cap: "Statistical accuracy across simulation conditions."
+
+# Calculate Monte Carlo confidence intervals for parameter bias
+accuracy_results <- power_results %>%
+  mutate(
+    bias_mcse = empirical_se / sqrt(replications),
+    bias_lower = bias - z * bias_mcse,
+    bias_upper = bias + z * bias_mcse,
+    zero_in_interval =
+      bias_lower <= 0 & bias_upper >= 0
+  ) %>%
+  select(
+    n, beta1, mean_estimate, bias,
+    bias_mcse, bias_lower, bias_upper,
+    zero_in_interval, empirical_se,
+    mean_estimated_se, se_ratio, coverage
+  )
+
+# Summarize statistical accuracy across simulation conditions
+accuracy_summary <- accuracy_results %>%
+  summarise(
+    conditions = n(),
+    min_bias = min(bias),
+    max_bias = max(bias),
+    max_absolute_bias = max(abs(bias)),
+    bias_intervals_containing_zero =
+      sum(zero_in_interval),
+    min_se_ratio = min(se_ratio),
+    max_se_ratio = max(se_ratio),
+    min_coverage = min(coverage),
+    max_coverage = max(coverage)
+  )
+
+# Display condition-level statistical accuracy results
+kable(
+  accuracy_results %>%
+    select(
+      n, beta1, mean_estimate, bias,
+      empirical_se, mean_estimated_se,
+      se_ratio, coverage
+    ),
+  col.names = c(
+    "n", "Effect", "Mean Est.",
+    "Bias", "Emp. SE", "Mean SE",
+    "SE Ratio", "Coverage"
+  ),
+  digits = 4
+)
+
+```
+
+The maximum absolute parameter bias across simulation conditions was `r round(accuracy_summary$max_absolute_bias, 5)`. The Monte Carlo confidence intervals for bias contained zero in `r accuracy_summary$bias_intervals_containing_zero` of the `r accuracy_summary$conditions` conditions. These findings indicate that the average coefficient estimates closely approximated their known population values, with no clear evidence of systematic overestimation or underestimation under the simulated conditions. See @tbl-statistical-accuracy.
+
+Standard error ratios ranged from `r round(accuracy_summary$min_se_ratio, 3)` to `r round(accuracy_summary$max_se_ratio, 3)`. Because a ratio of one indicates agreement between the mean estimated standard error and the empirical sampling standard deviation, these results provide evidence that the conventional standard errors were well calibrated under the specified population model.
+
+Empirical coverage of the nominal 95% regression confidence intervals ranged from `r scales::percent(accuracy_summary$min_coverage, accuracy = 0.1)` to `r scales::percent(accuracy_summary$max_coverage, accuracy = 0.1)`. The observed coverage rates were close to the nominal confidence level across the simulation conditions, indicating that the interval estimation procedure performed approximately as expected.
+
+Taken together, the parameter recovery, standard error calibration, confidence interval coverage, and Type I error results support the statistical performance of the regression estimation procedure under the specified data-generating conditions. These findings complement the numerical verification results and support interpreting the observed differences in statistical power in relation to sample size and population effect magnitude rather than substantial estimation bias or poorly calibrated statistical inference.
+
+```{r}
+#| label: export-power-analysis-results
+#| echo: false
+
+# Ensure the output directory exists
+dir.create("output", showWarnings = FALSE)
+
+# Save the complete summarized simulation results
+saveRDS(
+  power_results,
+  "output/power_results.rds"
+)
+
+# Define statistical and computational tables to export
+export_tables <- list(
+  power_table = power_table,
+  type1_results = type1_results,
+  accuracy_results = accuracy_results,
+  accuracy_summary = accuracy_summary,
+  power_thresholds = power_thresholds,
+  numerical_verification = verification_results,
+  simulation_counts = simulation_counts,
+  simulation_completion = simulation_completion,
+  benchmark_times = benchmark_times,
+  benchmark_summary = benchmark_summary,
+  startup_summary = startup_summary,
+  rng_verification = rng_verification
+)
+
+# Export each table as a CSV file
+for (table_name in names(export_tables)) {
+  write.csv(
+    export_tables[[table_name]],
+    file.path("output", paste0(table_name, ".csv")),
+    row.names = FALSE
+  )
+}
+
+# Export the statistical power figure
+ggsave(
+  "output/power_plot.png",
+  power_plot,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+# Export the Type I error figure
+ggsave(
+  "output/type1_plot.png",
+  type1_plot,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+# Verify that the expected analytical products were created
+expected_files <- c(
+  "simulation_results.rds",
+  "power_results.rds",
+  paste0(names(export_tables), ".csv"),
+  "power_plot.png",
+  "type1_plot.png"
+)
+
+stopifnot(
+  all(file.exists(file.path("output", expected_files)))
+)
+
+```
+
+All `r length(expected_files)` expected simulation and computational verification products were generated. These files provide access to the underlying simulation results, summarized statistical findings, benchmarking measurements, and figures independently of the rendered report.
+
+### Descriptive Statistics and Missing Data {#sec-descriptive-results}
+
+#### Descriptive Statistics and Distributions
+
+Descriptive statistics and visualizations were used to examine the characteristics of the empirical dataset before multiple imputation. Understanding the distributions, variability, and representation of the observed variables provides context for subsequent analytical decisions and interpretation of the regression results.
+
+Continuous variables were summarized using measures of central tendency, variability, and observed ranges. Categorical variables were summarized using frequencies and percentages. Descriptive statistics were calculated using all available observations for each variable rather than restricting the analysis to observations with complete data. Consequently, the number of observations contributing to each summary may differ across variables.
+
+As described in the Data section, the observation identifier (`id`) was excluded from distributional analyses because it does not represent a substantive characteristic.
+
+```{r}
+#| label: tbl-continuous-descriptives
+#| tbl-cap: "Descriptive statistics for continuous variables."
+
+# Identify continuous variables
+continuous_vars <- c(
+  "stress", "stress_z", "performance", "ses", "gpa"
+)
+
+# Reshape continuous variables
+continuous_long <- data_prepared %>%
+  select(all_of(continuous_vars)) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  )
+
+# Calculate descriptive statistics
+continuous_summary <- continuous_long %>%
+  group_by(Variable) %>%
+  summarise(
+    N = sum(!is.na(Value)),
+    Missing = sum(is.na(Value)),
+    Mean = mean(Value, na.rm = TRUE),
+    SD = sd(Value, na.rm = TRUE),
+    Min = min(Value, na.rm = TRUE),
+    Q1 = quantile(Value, 0.25, na.rm = TRUE),
+    Median = median(Value, na.rm = TRUE),
+    Q3 = quantile(Value, 0.75, na.rm = TRUE),
+    Max = max(Value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(match(Variable, continuous_vars))
+
+kable(
+  continuous_summary,
+  digits = 3
+)
+
+```
+
+The original stress variable had an observed mean of `r round(mean(data_prepared$stress, na.rm = TRUE), 2)` and a standard deviation of `r round(sd(data_prepared$stress, na.rm = TRUE), 2)`. Following standardization, the observed mean was approximately zero and the standard deviation was one, confirming that the transformation produced the intended reference scale. See @tbl-continuous-descriptives.
+
+Performance had an observed mean of `r round(mean(data_prepared$performance, na.rm = TRUE), 2)` and a standard deviation of `r round(sd(data_prepared$performance, na.rm = TRUE), 2)`. These statistics provide context for interpreting the magnitude of the subsequent regression coefficients in the original units of performance.
+
+Differences in the number of available observations across variables reflect missingness rather than differences in the original sample size.
+
+```{r}
+#| label: tbl-categorical-descriptives
+#| tbl-cap: "Descriptive statistics for categorical variables."
+
+# Calculate treatment group frequencies
+tx_summary <- data_prepared %>%
+  count(tx, name = "Frequency") %>%
+  mutate(
+    Variable = "tx",
+    Category = as.character(tx),
+    Percentage = 100 * Frequency / sum(Frequency)
+  ) %>%
+  select(Variable, Category, Frequency, Percentage)
+
+# Calculate time-of-day frequencies
+time_summary <- data_prepared %>%
+  count(time_of_day, name = "Frequency") %>%
+  mutate(
+    Variable = "time_of_day",
+    Category = as.character(time_of_day),
+    Percentage = 100 * Frequency / sum(Frequency)
+  ) %>%
+  select(Variable, Category, Frequency, Percentage)
+
+# Combine categorical summaries
+categorical_summary <- bind_rows(
+  tx_summary,
+  time_summary
+)
+
+kable(
+  categorical_summary,
+  digits = 2
+)
+
+```
+
+The treatment group accounted for `r round(100 * mean(data_prepared$tx == "treatment"), 1)`% of observations, compared with `r round(100 * mean(data_prepared$tx == "control"), 1)`% in the control group. Although both groups were represented, their unequal sizes may contribute to differences in the precision of group-specific estimates. These frequencies describe the observed sample and do not establish whether treatment assignment was randomized. See @tbl-categorical-descriptives.
+
+Histograms were used to examine the shape, variability, skewness, and potentially unusual observations within the continuous variables. Each histogram uses 15 bins and a variable-specific horizontal scale to accommodate differences in measurement units. Missing observations are excluded from each distribution.
+
+```{r}
+#| label: fig-continuous-distributions
+#| fig-cap: "Distributions of observed continuous variables before imputation. Missing observations are excluded."
+#| fig-width: 8
+#| fig-height: 7
+#| fig-align: center
+#| out-width: "100%"
+
+# Assign descriptive variable labels
+continuous_long <- continuous_long %>%
+  mutate(
+    Variable = factor(
+      Variable,
+      levels = continuous_vars,
+      labels = c(
+        "Stress",
+        "Standardized Stress",
+        "Performance",
+        "SES",
+        "GPA"
+      )
+    )
+  )
+
+# Visualize continuous distributions
+continuous_plot <- ggplot(
+  continuous_long,
+  aes(x = Value)
+) +
+  geom_histogram(
+    bins = 15,
+    fill = "steelblue",
+    color = "white",
+    na.rm = TRUE
+  ) +
+  facet_wrap(
+    ~ Variable,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  labs(
+    title = "Distributions of Continuous Variables",
+    x = "Observed Value",
+    y = "Frequency",
+    caption = "Missing observations are excluded."
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  )
+
+continuous_plot
+
+```
+
+The original and standardized stress variables exhibited similar distributional shapes, as expected because standardization changes the location and scale of a variable without changing its underlying distributional shape. See @fig-continuous-distributions.
+
+Performance and SES exhibited positive skewness, with observations concentrated at lower values and longer upper tails. SES also contained a potentially unusual observation at the upper end of its observed distribution. GPA was relatively evenly distributed across its observed range.
+
+These characteristics were documented without automatically transforming variables or excluding observations. Ordinary least squares regression does not require the predictors or outcome to be marginally normally distributed. Instead, relevant model assumptions are evaluated through the regression specification and residual diagnostics.
+
+The observed distributional characteristics also informed the selection of predictive mean matching for multiple imputation because this approach generates replacement values from observed donors rather than requiring normally distributed imputed values.
+
+Bar charts were used to examine the representation of each treatment group and time-of-day category. Frequencies and percentages are displayed together to communicate both the number and relative proportion of observations within each category.
+
+```{r}
+#| label: fig-categorical-distributions
+#| fig-cap: "Frequencies and percentages by treatment group and time-of-day category."
+#| fig-width: 8
+#| fig-height: 4
+#| fig-align: center
+#| out-width: "100%"
+
+# Prepare categorical summaries for visualization
+categorical_plot_data <- categorical_summary %>%
+  mutate(
+    Variable = factor(
+      Variable,
+      levels = c("tx", "time_of_day"),
+      labels = c("Treatment Group", "Time of Day")
+    ),
+    Category = factor(
+      Category,
+      levels = c(
+        "control", "treatment",
+        "morning", "afternoon", "evening"
+      ),
+      labels = c(
+        "Control", "Treatment",
+        "Morning", "Afternoon", "Evening"
+      )
+    )
+  )
+
+# Visualize categorical distributions
+categorical_plot <- ggplot(
+  categorical_plot_data,
+  aes(x = Category, y = Frequency)
+) +
+  geom_col(fill = "steelblue", width = 0.65) +
+  geom_text(
+    aes(label = paste0(Frequency, " (", Percentage, "%)")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  facet_wrap(
+    ~ Variable,
+    scales = "free_x",
+    nrow = 1
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Distributions of Categorical Variables",
+    x = NULL,
+    y = "Frequency"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  )
+
+categorical_plot
+
+```
+
+All treatment and time-of-day categories were represented in the dataset. Afternoon was the most frequently observed time-of-day category, followed by morning and evening. Differences in category sizes are relevant when comparing missingness rates because percentages calculated from smaller groups may be more sensitive to individual observations. See @fig-categorical-distributions.
+
+#### Missing Data Patterns
+
+Missing data were examined at both the variable and observation levels before multiple imputation. Variable-level summaries identify which variables contain missing values and the extent of missingness within each variable. Observation-level summaries identify how missing values occur together across records and the number of observations that would be excluded under complete-case analysis.
+
+Standardized stress was excluded from the missingness summaries because its missingness pattern is identical to that of the original stress variable. Including both versions would duplicate the same missing information.
+
+```{r}
+#| label: tbl-missing-summary
+#| tbl-cap: "Missing data by original variable."
+
+# Identify original variables
+original_vars <- c(
+  "id", "stress", "tx", "performance",
+  "time_of_day", "ses", "gpa"
+)
+
+# Summarize missingness by variable
+missing_summary <- data_prepared %>%
+  select(all_of(original_vars)) %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Missing"
+  ) %>%
+  mutate(
+    Observed = nrow(data_prepared) - Missing,
+    Percent_Missing = 100 * Missing / nrow(data_prepared)
+  ) %>%
+  select(Variable, Observed, Missing, Percent_Missing)
+
+kable(
+  missing_summary,
+  digits = 2
+)
+
+```
+
+Missing values were identified in stress and performance. Stress contained `r sum(is.na(data_prepared$stress))` missing observations (`r round(100 * mean(is.na(data_prepared$stress)), 1)`%), while performance contained `r sum(is.na(data_prepared$performance))` missing observations (`r round(100 * mean(is.na(data_prepared$performance)), 1)`%). All other original variables were fully observed. See @tbl-missing-summary.
+
+Missingness percentages were calculated using the total number of original observations as the denominator. @fig-missing-percentage facilitates comparisons of missingness across variables.
+
+```{r}
+#| label: fig-missing-percentage
+#| fig-cap: "Percentage of missing observations by original variable before imputation."
+#| fig-width: 8
+#| fig-height: 4
+#| fig-align: center
+#| out-width: "100%"
+
+# Visualize missingness by variable
+missing_plot <- ggplot(
+  missing_summary,
+  aes(
+    x = factor(Variable, levels = rev(original_vars)),
+    y = Percent_Missing
+  )
+) +
+  geom_col(fill = "steelblue", width = 0.65) +
+  geom_text(
+    aes(label = paste0(Percent_Missing, "%")),
+    hjust = -0.2,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    limits = c(0, 100),
+    labels = scales::label_percent(scale = 1)
+  ) +
+  labs(
+    title = "Percentage of Missing Data by Variable",
+    x = NULL,
+    y = "Missing Observations (%)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  )
+
+missing_plot
+
+```
+
+Although variable-level summaries identify the extent of missingness within individual variables, they do not indicate whether missing values occur within the same observations. Adding the number of missing stress and performance values would therefore not necessarily provide the number of incomplete observations.
+
+To examine the joint distribution of missingness, observations were classified into four mutually exclusive patterns based on whether stress and performance were observed or missing. The resulting visualization displays the frequency and percentage of observations associated with each pattern.
+
+```{r}
+#| label: fig-missing-patterns
+#| fig-cap: "Joint missingness patterns for stress and performance, including frequencies and percentages."
+#| fig-width: 8
+#| fig-height: 3.5
+#| fig-align: center
+#| out-width: "100%"
+
+# Classify observations by missingness pattern
+missing_patterns <- data_prepared %>%
+  mutate(
+    Pattern = case_when(
+      !is.na(stress) & !is.na(performance) ~
+        "Both observed",
+      is.na(stress) & !is.na(performance) ~
+        "Stress missing only",
+      !is.na(stress) & is.na(performance) ~
+        "Performance missing only",
+      is.na(stress) & is.na(performance) ~
+        "Both missing"
+    ),
+    Pattern = factor(
+      Pattern,
+      levels = c(
+        "Both observed",
+        "Stress missing only",
+        "Performance missing only",
+        "Both missing"
+      )
+    )
+  )
+
+# Summarize missingness patterns
+pattern_summary <- missing_patterns %>%
+  count(Pattern, name = "Frequency", .drop = FALSE) %>%
+  mutate(
+    Percentage = 100 * Frequency / sum(Frequency)
+  )
+
+# Prepare aggregated missingness patterns
+pattern_plot_data <- pattern_summary %>%
+  mutate(
+    Stress = Pattern %in% c(
+      "Stress missing only", "Both missing"
+    ),
+    Performance = Pattern %in% c(
+      "Performance missing only", "Both missing"
+    ),
+    Pattern_Label = paste0(
+      Pattern, " (", Frequency, "; ", Percentage, "%)"
+    )
+  ) %>%
+  pivot_longer(
+    cols = c(Stress, Performance),
+    names_to = "Variable",
+    values_to = "Missing"
+  ) %>%
+  mutate(
+    Variable = factor(
+      Variable,
+      levels = c("Stress", "Performance")
+    ),
+    Pattern_Label = factor(
+      Pattern_Label,
+      levels = rev(unique(Pattern_Label))
+    ),
+    Status = factor(
+      Missing,
+      levels = c(FALSE, TRUE),
+      labels = c("Observed", "Missing")
+    )
+  )
+
+# Visualize aggregated missingness patterns
+missing_matrix_plot <- ggplot(
+  pattern_plot_data,
+  aes(x = Variable, y = Pattern_Label, fill = Status)
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 1
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Observed" = "steelblue",
+      "Missing" = "orange"
+    )
+  ) +
+  labs(
+    title = "Missing Data Patterns",
+    subtitle = "Frequency and percentage of observations",
+    x = NULL,
+    y = NULL,
+    fill = NULL,
+    caption = "All other original variables are fully observed."
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  ) +
+  theme(
+    legend.position = "bottom",
+    panel.grid = element_blank()
+  )
+
+missing_matrix_plot
+```
+
+Of the `r nrow(data_prepared)` original observations, `r sum(complete.cases(data_prepared))` had complete data, while `r sum(!complete.cases(data_prepared))` had at least one missing value. Specifically, `r pattern_summary$Frequency[pattern_summary$Pattern == "Stress missing only"]` observations were missing stress only, `r pattern_summary$Frequency[pattern_summary$Pattern == "Performance missing only"]` were missing performance only, and `r pattern_summary$Frequency[pattern_summary$Pattern == "Both missing"]` were missing both variables. See @fig-missing-patterns.
+
+Consequently, a complete-case regression analysis would retain only `r sum(complete.cases(data_prepared))` observations and exclude `r round(100 * mean(!complete.cases(data_prepared)), 1)`% of the original sample.
+
+This reduction in available observations could decrease statistical precision and power and potentially introduce bias if complete observations differ systematically from incomplete observations. The simulation results illustrate the general importance of sample size for statistical power, although the simulated power estimates cannot be directly applied to the empirical dataset because its population parameters and data-generating conditions are unknown.
+
+Multiple imputation was therefore used to retain incomplete observations and incorporate available information into the analysis. However, retaining the original sample size through imputation does not imply that the completed dataset contains the same amount of information as a dataset in which all values were originally observed.
+
+#### Associations with Missingness
+
+Descriptive comparisons were conducted to examine whether missingness in stress and performance varied across observed characteristics. Identifying potential associations between missingness and observed information helps inform the selection of predictors and auxiliary variables for multiple imputation.
+
+These comparisons were exploratory rather than formal hypothesis tests. Their purpose was to characterize potential missingness patterns rather than establish statistically significant differences or determine the underlying missing-data mechanism.
+
+For continuous characteristics, available-case means were compared between observations with and without missing values in each incomplete variable. Group membership was defined separately according to missingness in stress and performance.
+
+```{r}
+#| label: tbl-continuous-missingness
+#| tbl-cap: "Continuous characteristics by missingness status. N represents the number of observations in each missingness group. Means use available observations. Other Mean refers to performance for stress and stress for performance."
+
+# Compare characteristics by stress missingness
+stress_missing_comparison <- data_prepared %>%
+  group_by(Missing = is.na(stress)) %>%
+  summarise(
+    N = n(),
+    Mean_Other = mean(performance, na.rm = TRUE),
+    Mean_SES = mean(ses, na.rm = TRUE),
+    Mean_GPA = mean(gpa, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Variable = "Stress")
+
+# Compare characteristics by performance missingness
+performance_missing_comparison <- data_prepared %>%
+  group_by(Missing = is.na(performance)) %>%
+  summarise(
+    N = n(),
+    Mean_Other = mean(stress, na.rm = TRUE),
+    Mean_SES = mean(ses, na.rm = TRUE),
+    Mean_GPA = mean(gpa, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Variable = "Performance")
+
+# Combine continuous missingness comparisons
+continuous_missing_comparison <- bind_rows(
+  stress_missing_comparison,
+  performance_missing_comparison
+) %>%
+  mutate(
+    Status = if_else(Missing, "Missing", "Observed")
+  ) %>%
+  select(
+    Variable, Status, N,
+    Mean_Other, Mean_SES, Mean_GPA
+  )
+
+kable(
+  continuous_missing_comparison,
+  digits = 3,
+  col.names = c(
+    "Variable", "Status", "N",
+    "Other Mean", "SES Mean", "GPA Mean"
+  )
+)
+
+```
+
+The group sample sizes represent the number of observations classified as observed or missing for the variable of interest. Because stress and performance both contain missing values, the number of observations contributing to their available-case means may be smaller than the corresponding group sample size. SES and GPA are fully observed, so their means use all observations within each group. See @tbl-continuous-missingness.
+
+Observations with missing stress values exhibited lower average performance, SES, and GPA than observations with available stress values. Differences associated with performance missingness were comparatively modest. These descriptive patterns suggest that stress missingness may be associated with observed characteristics, particularly SES and GPA.
+
+However, the relatively small number of observations with missing values limits the precision of these comparisons. The observed differences should therefore be interpreted as exploratory patterns rather than established relationships.
+
+For categorical characteristics, missingness percentages were calculated separately within each treatment and time-of-day category. The denominator for each percentage is the total number of observations within the corresponding category rather than the total sample size.
+
+```{r}
+#| label: tbl-categorical-missingness
+#| tbl-cap: "Missingness rates by categorical characteristics."
+
+# Calculate missingness rates by treatment group
+missing_by_tx <- data_prepared %>%
+  group_by(tx) %>%
+  summarise(
+    N = n(),
+    Stress_Missing_Pct = 100 * mean(is.na(stress)),
+    Performance_Missing_Pct =
+      100 * mean(is.na(performance)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Variable = "Treatment",
+    Category = as.character(tx)
+  ) %>%
+  select(
+    Variable, Category, N,
+    Stress_Missing_Pct, Performance_Missing_Pct
+  )
+
+# Calculate missingness rates by time of day
+missing_by_time <- data_prepared %>%
+  group_by(time_of_day) %>%
+  summarise(
+    N = n(),
+    Stress_Missing_Pct = 100 * mean(is.na(stress)),
+    Performance_Missing_Pct =
+      100 * mean(is.na(performance)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Variable = "Time of Day",
+    Category = as.character(time_of_day)
+  ) %>%
+  select(
+    Variable, Category, N,
+    Stress_Missing_Pct, Performance_Missing_Pct
+  )
+
+# Combine categorical missingness comparisons
+categorical_missing_comparison <- bind_rows(
+  missing_by_tx,
+  missing_by_time
+)
+
+kable(
+  categorical_missing_comparison,
+  digits = 2,
+  col.names = c(
+    "Variable", "Category", "N",
+    "Stress Missing (%)", "Performance Missing (%)"
+  )
+)
+
+```
+
+Missingness rates were relatively similar across treatment groups but exhibited greater variation across time-of-day categories. Stress missingness was highest in the morning, while performance missingness was highest in the afternoon. Both variables exhibited their lowest missingness rates in the evening. See @tbl-categorical-missingness.
+
+These comparisons suggest that time of day may provide useful information for predicting missing values. However, differences in category sizes and the relatively small number of missing observations should be considered when interpreting the observed percentages.
+
+Collectively, the continuous and categorical comparisons provide an empirical rationale for including SES, GPA, and time of day as auxiliary variables in the multiple imputation model. Treatment group membership, standardized stress, and performance were also included to preserve relationships relevant to the substantive regression analysis.
+
+Although the descriptive findings suggest that missingness may be associated with observed information, they cannot establish whether the missing-at-random assumption holds. The possibility that missingness depends on unobserved values cannot be ruled out.
+
+Accordingly, the multiple imputation results are evaluated through computational and distributional diagnostics in the following subsection, while the validity of the assumed missing-data mechanism remains a limitation of the empirical analysis.
+
+To apply these descriptive procedures to another dataset, the reader would modify the continuous and categorical variable lists, identify variables containing missing values, and redefine the joint missingness patterns and comparison groups accordingly. The same general approach can be used to characterize observed distributions and investigate potential associations with missingness before selecting an appropriate missing-data treatment.
+
+```{r}
+#| label: descriptive-analysis-exports
+#| echo: false
+
+# Verify that summaries account for all observations
+stopifnot(
+  all(continuous_summary$N +
+        continuous_summary$Missing == nrow(data_prepared)),
+  all(missing_summary$Observed +
+        missing_summary$Missing == nrow(data_prepared)),
+  sum(pattern_summary$Frequency) == nrow(data_prepared),
+  abs(sum(pattern_summary$Percentage) - 100) < 1e-8
+)
+
+# Export descriptive statistics and missingness summaries
+descriptive_exports <- list(
+  continuous_summary = continuous_summary,
+  categorical_summary = categorical_summary,
+  missing_summary = missing_summary,
+  pattern_summary = pattern_summary,
+  continuous_missing_comparison =
+    continuous_missing_comparison,
+  categorical_missing_comparison =
+    categorical_missing_comparison
+)
+
+for (table_name in names(descriptive_exports)) {
+  write.csv(
+    descriptive_exports[[table_name]],
+    file.path("output", paste0(table_name, ".csv")),
+    row.names = FALSE
+  )
+}
+
+# Export descriptive and missingness figures
+ggsave(
+  "output/continuous_plot.png",
+  continuous_plot,
+  width = 8, height = 7, dpi = 300
+)
+
+ggsave(
+  "output/categorical_plot.png",
+  categorical_plot,
+  width = 8, height = 4, dpi = 300
+)
+
+ggsave(
+  "output/missing_plot.png",
+  missing_plot,
+  width = 8, height = 4, dpi = 300
+)
+
+ggsave(
+  "output/missing_matrix_plot.png",
+  missing_matrix_plot,
+  width = 8, height = 3.5, dpi = 300
+)
+
+```
+
+Computational checks confirmed that the descriptive and missingness summaries accounted for all original observations and that the mutually exclusive missingness patterns accounted for the complete sample. The descriptive statistics, missingness summaries, and associated figures were saved for subsequent inspection and reproducibility.
+
+### Multiple Imputation {#sec-imputation-results}
+
+#### Imputation Diagnostics
+
+The multiple imputation procedure generated `r imputed_data$m` completed datasets in `r round(imputation_time[["elapsed"]], 2)` seconds. Across all imputations, `r length(unlist(imputed_data$imp$stress_z))` replacement values were generated for standardized stress and `r length(unlist(imputed_data$imp$performance))` for performance.
+
+Before selecting a completed dataset for regression analysis, computational and distributional diagnostics were examined to evaluate the stability of the imputation procedure and the plausibility of the generated replacement values.
+
+Logged imputation events were examined to identify potential computational or modeling problems encountered during the imputation process.
+
+```{r}
+#| label: imputation-events
+
+# Examine any logged imputation events
+imputed_data$loggedEvents
+
+```
+
+`r if (is.null(imputed_data$loggedEvents)) "No imputation events were logged during the procedure." else paste(nrow(imputed_data$loggedEvents), "imputation events were logged and require inspection.")`
+
+The absence of logged events indicates that the imputation procedure did not report the types of computational or modeling problems monitored by the software. However, additional diagnostics are necessary to evaluate the behavior of the imputation chains and the plausibility of the generated values.
+
+Trace plots were used to examine changes in the means and standard deviations of imputed values across iterations. Each chain corresponds to one of the completed datasets, allowing the behavior of the iterative procedure to be compared across imputations.
+
+```{r}
+#| label: fig-imputation-trace
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: center
+#| out-width: "100%"
+#| fig-cap: "Trace plots of imputed means and standard deviations across iterations."
+
+# Examine convergence across imputation chains
+plot(imputed_data, c("stress_z", "performance"))
+
+```
+
+The trace plots exhibited substantial overlap among the imputation chains, relatively stable fluctuations, and no apparent persistent trends or systematic separation across iterations. These patterns provide visual evidence of computational stability and support retaining the specified `r n_iterations` iterations per chain. See @fig-imputation-trace.
+
+However, visual stability does not establish convergence definitively or demonstrate that the imputation model is correctly specified.
+
+Density plots were subsequently examined to compare the distributions of observed and imputed values. These comparisons help identify substantial distributional discrepancies and assess whether the generated replacement values are plausible relative to the observed data.
+
+```{r}
+#| label: fig-imputation-density-stress
+#| fig-width: 6
+#| fig-height: 4
+#| fig-align: center
+#| out-width: "85%"
+#| fig-cap: "Observed and imputed distributions of standardized stress."
+
+# Compare observed and imputed stress distributions
+densityplot(imputed_data, ~ stress_z)
+
+```
+
+See @fig-imputation-density-stress.
+
+```{r}
+#| label: fig-imputation-density-performance
+#| fig-width: 6
+#| fig-height: 4
+#| fig-align: center
+#| out-width: "85%"
+#| fig-cap: "Observed and imputed distributions of performance."
+
+# Compare observed and imputed performance distributions
+densityplot(imputed_data, ~ performance)
+
+```
+
+The density plots exhibited substantial overlap between observed and imputed distributions for both standardized stress and performance. The imputed stress distributions were generally concentrated around the central portion of the observed distribution, while the imputed performance distributions retained the positive skewness evident in the observed data. See @fig-imputation-density-performance.
+
+Variation across imputed distributions is expected because each completed dataset contains a different set of plausible replacement values and relatively few observations require imputation.
+
+Although predictive mean matching selects replacement values from observed donors, the smoothed density curves may extend beyond the observed range because of the kernel density estimation procedure. Such extensions do not necessarily indicate that replacement values fall outside the observed range.
+
+To complement the visual comparisons, descriptive statistics were calculated separately for observed values and replacement values generated across all imputations.
+
+```{r}
+#| label: tbl-imputation-summary
+#| tbl-cap: "Descriptive comparison of observed and imputed values. Imputed-value counts represent replacement values across all imputations rather than independent observations."
+
+# Define a reusable descriptive statistics function
+summarize_values <- function(x) {
+  data.frame(
+    N = length(x),
+    Mean = mean(x),
+    SD = sd(x),
+    Min = min(x),
+    Q1 = unname(quantile(x, 0.25)),
+    Median = median(x),
+    Q3 = unname(quantile(x, 0.75)),
+    Max = max(x)
+  )
+}
+
+# Extract observed and imputed values
+observed_stress <- na.omit(imputation_data$stress_z)
+observed_performance <- na.omit(imputation_data$performance)
+
+imputed_stress <- unlist(imputed_data$imp$stress_z)
+imputed_performance <- unlist(imputed_data$imp$performance)
+
+# Compare observed and imputed descriptive statistics
+imputation_summary <- bind_rows(
+  summarize_values(observed_stress) %>%
+    mutate(Variable = "Stress", Status = "Observed"),
+  
+  summarize_values(imputed_stress) %>%
+    mutate(Variable = "Stress", Status = "Imputed"),
+  
+  summarize_values(observed_performance) %>%
+    mutate(Variable = "Performance", Status = "Observed"),
+  
+  summarize_values(imputed_performance) %>%
+    mutate(Variable = "Performance", Status = "Imputed")
+) %>%
+  select(Variable, Status, everything())
+
+kable(
+  imputation_summary,
+  digits = 3,
+  row.names = FALSE
+)
+
+# Verify that imputations correspond to observed donor values
+stopifnot(
+  all(is.finite(imputed_stress)),
+  all(is.finite(imputed_performance)),
+  all(imputed_stress %in% observed_stress),
+  all(imputed_performance %in% observed_performance)
+)
+
+```
+
+Across all imputations, replacement values for standardized stress had a mean of `r round(mean(imputed_stress), 3)` and a standard deviation of `r round(sd(imputed_stress), 3)`, compared with an observed mean of approximately zero and a standard deviation of one. The imputed stress values therefore exhibited somewhat lower average stress and variability than the observed values. See @tbl-imputation-summary.
+
+Replacement values for performance had a mean of `r round(mean(imputed_performance), 3)` and a standard deviation of `r round(sd(imputed_performance), 3)`, compared with an observed mean of `r round(mean(observed_performance), 3)` and a standard deviation of `r round(sd(observed_performance), 3)`. These results indicate relatively similar central tendencies and variability between observed and imputed performance values.
+
+Differences between observed and imputed distributions are not necessarily problematic because observations with missing values may differ systematically from those with observed values. The objective of multiple imputation is to generate plausible replacement values conditional on available information rather than reproduce the marginal distributions of the observed values exactly.
+
+The imputed-value counts represent replacement values generated across all completed datasets. Specifically, `r sum(is.na(imputation_data$stress_z))` missing stress values and `r sum(is.na(imputation_data$performance))` missing performance values were replaced in each of the `r n_imputations` completed datasets. These replacement values do not represent additional independent observations.
+
+Computational checks confirmed that all imputed values were finite and corresponded to observed donor values, consistent with the predictive mean matching procedure.
+
+Collectively, the trace plots, distributional comparisons, and computational checks provide evidence of imputation stability and plausibility. However, these diagnostics cannot establish that the missing-at-random assumption holds, that the imputation model is correctly specified, or that the subsequent regression estimates are unbiased.
+
+#### Selected Analytic Dataset
+
+Following diagnostic evaluation, one completed dataset was randomly selected from the `r n_imputations` available imputations using the prespecified selection seed. The selection was conducted without reference to the characteristics of individual completed datasets or their subsequent regression results.
+
+The selected dataset was reconstructed to retain the original observation identifiers, stress values expressed in their original measurement units, and indicators identifying originally missing stress and performance values.
+
+For observations with missing stress values, the imputed standardized values were converted back to the original measurement scale by reversing the transformation defined in @eq-standardization:
+
+$$
+X_i = Z_i s_{obs} + \bar{X}_{obs}
+$$ {#eq-reverse-standardization}
+
+Originally observed stress values were retained without modification. The missingness indicators allow originally observed and imputed values to be distinguished in subsequent inspection of the completed dataset.
+
+```{r}
+#| label: select-imputation
+
+# Randomly select one completed dataset
+set.seed(selection_seed)
+
+selected_imputation <- sample.int(
+  n = n_imputations,
+  size = 1
+)
+
+selected_data <- complete(
+  imputed_data,
+  action = selected_imputation
+)
+
+# Restore identifiers, original stress units, and missingness indicators
+analytic_data <- selected_data %>%
+  mutate(
+    id = data_prepared$id,
+    stress = if_else(
+      is.na(data_prepared$stress),
+      stress_z * stress_sd + stress_mean,
+      data_prepared$stress
+    ),
+    stress_imputed = is.na(data_prepared$stress_z),
+    performance_imputed = is.na(data_prepared$performance)
+  ) %>%
+  select(
+    id, stress, stress_z, tx, performance,
+    time_of_day, ses, gpa,
+    stress_imputed, performance_imputed
+  )
+
+# Identify originally observed values
+stress_observed <- !is.na(data_prepared$stress_z)
+performance_observed <- !is.na(data_prepared$performance)
+
+# Verify that observations and originally observed values are preserved
+stopifnot(
+  nrow(analytic_data) == nrow(data_prepared),
+  !anyNA(analytic_data),
+  identical(analytic_data$id, data_prepared$id),
+  identical(
+    analytic_data$stress_z[stress_observed],
+    data_prepared$stress_z[stress_observed]
+  ),
+  identical(
+    analytic_data$stress[stress_observed],
+    data_prepared$stress[stress_observed]
+  ),
+  identical(
+    analytic_data$performance[performance_observed],
+    data_prepared$performance[performance_observed]
+  ),
+  identical(analytic_data$tx, data_prepared$tx),
+  identical(analytic_data$time_of_day, data_prepared$time_of_day),
+  identical(analytic_data$ses, data_prepared$ses),
+  identical(analytic_data$gpa, data_prepared$gpa),
+  sum(analytic_data$stress_imputed) ==
+    sum(is.na(data_prepared$stress_z)),
+  sum(analytic_data$performance_imputed) ==
+    sum(is.na(data_prepared$performance))
+)
+
+```
+
+Completed dataset `r selected_imputation` was randomly selected for subsequent regression analysis. The final analytic dataset contains `r nrow(analytic_data)` observations and `r ncol(analytic_data)` variables, including the original and standardized stress variables and two indicators identifying originally missing values.
+
+Computational checks confirmed that all original observations, identifiers, and originally observed values were preserved. The completed dataset contains `r sum(analytic_data$stress_imputed)` imputed stress values and `r sum(analytic_data$performance_imputed)` imputed performance values, corresponding to the original missingness counts. No missing values remained.
+
+Descriptive statistics were calculated for the two continuous regression variables to characterize the selected completed dataset before model estimation.
+
+```{r}
+#| label: tbl-selected-data
+#| tbl-cap: "Descriptive statistics for the selected completed dataset."
+
+# Summarize the completed continuous regression variables
+selected_data_summary <- bind_rows(
+  summarize_values(analytic_data$stress_z) %>%
+    mutate(Variable = "Standardized Stress"),
+  
+  summarize_values(analytic_data$performance) %>%
+    mutate(Variable = "Performance")
+) %>%
+  select(Variable, everything())
+
+kable(
+  selected_data_summary,
+  digits = 3,
+  row.names = FALSE
+)
+
+```
+
+Following imputation, standardized stress had a mean of `r round(mean(analytic_data$stress_z), 3)` and a standard deviation of `r round(sd(analytic_data$stress_z), 3)`. Performance had a mean of `r round(mean(analytic_data$performance), 3)` and a standard deviation of `r round(sd(analytic_data$performance), 3)`. See @tbl-selected-data.
+
+Stress was not restandardized following imputation because the original observed mean and standard deviation define the reference scale used throughout the investigation. Consequently, the completed standardized stress variable is not expected to have a mean of exactly zero or a standard deviation of exactly one.
+
+The completed dataset retains all original observations, including those that would have been excluded under complete-case analysis. Nevertheless, the absence of missing values in the completed dataset does not eliminate uncertainty associated with the imputed values.
+
+As required by the assignment, subsequent regression analyses use this single randomly selected completed dataset rather than combining estimates across all imputations. The resulting coefficient estimates, standard errors, and confidence intervals are therefore conditional on the selected dataset and do not fully reflect uncertainty associated with missing-data treatment.
+
+The selected analytic dataset provides the input for estimating the associations between standardized stress, treatment group membership, and performance.
+
+```{r}
+#| label: save-imputation-results
+#| echo: false
+
+# Save the multiple imputation object and selected analytic dataset
+saveRDS(imputed_data, "output/imputed_data.rds")
+saveRDS(analytic_data, "output/analytic_data.rds")
+
+write.csv(
+  analytic_data,
+  "output/analytic_data.csv",
+  row.names = FALSE
+)
+
+# Save imputation summaries
+write.csv(
+  imputation_summary,
+  "output/imputation_summary.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  selected_data_summary,
+  "output/selected_data_summary.csv",
+  row.names = FALSE
+)
+
+# Document the randomly selected imputation
+write.csv(
+  data.frame(
+    Selected_Imputation = selected_imputation,
+    Imputation_Seed = imputation_seed,
+    Selection_Seed = selection_seed
+  ),
+  "output/imputation_selection.csv",
+  row.names = FALSE
+)
+
+# Save diagnostic figures
+png(
+  "output/imputation_trace.png",
+  width = 8, height = 6, units = "in", res = 300
+)
+
+print(plot(imputed_data, c("stress_z", "performance")))
+
+invisible(dev.off())
+
+png(
+  "output/imputation_density_stress.png",
+  width = 6, height = 4, units = "in", res = 300
+)
+
+print(densityplot(imputed_data, ~ stress_z,
+            par.settings = list(superpose.line = list(col = c("steelblue", "orange")), background = list(col = "white"))))
+
+invisible(dev.off())
+
+png(
+  "output/imputation_density_performance.png",
+  width = 6, height = 4, units = "in", res = 300
+)
+
+print(densityplot(imputed_data, ~ performance,
+            par.settings = list(superpose.line = list(col = c("steelblue", "orange")), background = list(col = "white"))))
+
+invisible(dev.off())
+```
+
+The complete multiple imputation object, selected analytic dataset, descriptive summaries, diagnostic figures, and imputation selection information were saved for subsequent inspection and reproducibility. Retaining the complete imputation object also allows the remaining completed datasets to be accessed without repeating the imputation procedure.
+
+### Regression Analysis {#sec-regression-results}
+
+#### Model Estimation and Diagnostics
+
+The two-predictor regression model was estimated using the randomly selected completed dataset (imputation `r selected_imputation`). The model examines the associations between standardized stress, treatment group membership, and performance using `r nrow(analytic_data)` observations.
+
+Before estimating the model, computational checks verified that the analytic dataset retained the original sample size, contained no remaining missing values, and preserved the intended treatment group coding.
+
+```{r}
+#| label: estimate-regression
+
+# Verify analytic dataset
+stopifnot(
+  nrow(analytic_data) == nrow(data_prepared),
+  !anyNA(analytic_data),
+  is.factor(analytic_data$tx),
+  levels(analytic_data$tx)[1] == "control"
+)
+
+# Estimate the regression model
+regression_model <- lm(
+  regression_formula,
+  data = analytic_data
+)
+
+# Extract model fit statistics
+regression_summary <- summary(regression_model)
+regression_r2 <- regression_summary$r.squared
+regression_adjusted_r2 <- regression_summary$adj.r.squared
+
+```
+
+The model accounted for approximately `r round(100 * regression_r2, 1)`% of the variability in performance ($R^2$ = `r round(regression_r2, 3)`; adjusted $R^2$ = `r round(regression_adjusted_r2, 3)`). Although the model accounted for some variability in performance, a substantial proportion remained unexplained.
+
+These statistics describe the explanatory performance of the fitted model within the selected completed dataset rather than its ability to predict performance in new observations.
+
+Before interpreting the regression coefficients and their associated uncertainty, residual diagnostic plots were examined to evaluate the plausibility of the underlying model assumptions.
+
+```{r}
+#| label: fig-regression-diagnostics
+#| fig-cap: "Diagnostic plots for the two-predictor regression model."
+#| fig-width: 8
+#| fig-height: 7
+
+# Generate regression diagnostic plots
+old_par <- par(mfrow = c(2, 2), bg = "white")
+
+plot(
+  regression_model,
+  which = c(1, 2, 3, 5),
+  col = "steelblue"
+)
+
+par(old_par)
+
+```
+
+As shown in @fig-regression-diagnostics, the residuals-versus-fitted plot did not exhibit a pronounced nonlinear pattern, although the separation of fitted values into two groups limited the assessment of linearity. The normal Q-Q plot indicated departures from residual normality, particularly in the upper tail, while the scale-location plot suggested that residual variability may increase with fitted performance.
+
+The residuals-versus-leverage plot identified several observations warranting attention. However, the diagnostic evidence did not provide sufficient justification to exclude observations or modify the model specification. Independence of observations could not be established from the diagnostic plots or the available study information.
+
+These findings suggest potential departures from the assumptions underlying conventional OLS inference. The comparison with bootstrap standard errors is therefore particularly relevant for evaluating whether the substantive conclusions are sensitive to the uncertainty estimation method. However, bootstrapping does not correct model misspecification, establish independence, or eliminate uncertainty associated with imputation.
+
+#### Regression Estimates and Bootstrap Standard Errors
+
+To evaluate the sensitivity of estimated uncertainty to the standard error estimation method, the regression model was repeatedly estimated using bootstrap samples drawn from the selected completed dataset.
+
+Each bootstrap sample contained `r nrow(analytic_data)` observations sampled with replacement. The original regression specification was retained across replications so that differences in estimated uncertainty could be attributed to the standard error estimation procedures rather than changes in the model specification.
+
+```{r}
+#| label: regression-bootstrap
+
+set.seed(bootstrap_seed)
+
+n_obs <- nrow(analytic_data)
+
+# Preallocate storage for bootstrap coefficient estimates
+bootstrap_estimates <- matrix(
+  NA_real_,
+  nrow = n_bootstrap,
+  ncol = length(coef(regression_model)),
+  dimnames = list(NULL, names(coef(regression_model)))
+)
+
+# Conduct bootstrap replications
+for (b in seq_len(n_bootstrap)) {
+  
+  bootstrap_indices <- sample.int(
+    n = n_obs,
+    size = n_obs,
+    replace = TRUE
+  )
+  
+  bootstrap_data <- analytic_data[bootstrap_indices, ]
+  
+  bootstrap_model <- lm(
+    regression_formula,
+    data = bootstrap_data
+  )
+  
+  bootstrap_estimates[b, ] <- coef(bootstrap_model)
+}
+
+# Verify bootstrap completion
+stopifnot(
+  nrow(bootstrap_estimates) == n_bootstrap,
+  ncol(bootstrap_estimates) == length(coef(regression_model)),
+  all(is.finite(bootstrap_estimates))
+)
+
+# Calculate conventional and bootstrap standard errors
+lm_summary <- coef(regression_model |> summary())
+
+naive_se <- lm_summary[, "Std. Error"]
+bootstrap_se <- apply(bootstrap_estimates, 2, sd)
+
+# Calculate confidence intervals
+naive_ci <- confint(
+  regression_model,
+  level = 1 - regression_alpha
+)
+
+bootstrap_critical <- qnorm(1 - regression_alpha / 2)
+
+bootstrap_ci <- data.frame(
+  Lower_CI = as.numeric(
+    coef(regression_model) - bootstrap_critical * bootstrap_se
+  ),
+  Upper_CI = as.numeric(
+    coef(regression_model) + bootstrap_critical * bootstrap_se
+  )
+)
+
+# Calculate percentage differences in standard errors
+se_percent_change <- 100 * (bootstrap_se - naive_se) / naive_se
+
+```
+
+All `r format(nrow(bootstrap_estimates), big.mark = ",")` bootstrap replications produced finite estimates for the `r ncol(bootstrap_estimates)` regression parameters. The original OLS coefficient estimates were retained as the primary point estimates, while the standard deviations of the bootstrap coefficient estimates were used to approximate their sampling variability.
+
+The following table presents the regression coefficient estimates, conventional and bootstrap standard errors, corresponding confidence intervals, and conventional p-values. Presenting both uncertainty estimation approaches together facilitates direct comparisons while retaining a common set of coefficient estimates.
+
+```{r}
+#| label: tbl-regression-results
+#| tbl-cap: "Regression estimates and uncertainty by standard error estimation method."
+
+# Combine regression results
+regression_results <- data.frame(
+  Parameter = c("Intercept", "Standardized Stress", "Treatment"),
+  Estimate = as.numeric(coef(regression_model)),
+  Naive_SE = as.numeric(naive_se),
+  Naive_CI_Lower = naive_ci[, 1],
+  Naive_CI_Upper = naive_ci[, 2],
+  Bootstrap_SE = as.numeric(bootstrap_se),
+  Bootstrap_CI_Lower = bootstrap_ci$Lower_CI,
+  Bootstrap_CI_Upper = bootstrap_ci$Upper_CI,
+  P_Value = lm_summary[, "Pr(>|t|)"],
+  row.names = NULL
+)
+
+# Format results for presentation
+regression_table <- regression_results %>%
+  transmute(
+    Parameter = c("Intercept", "Stress (z)", "Treatment"),
+    Estimate = sprintf("%.3f", Estimate),
+    `OLS SE` = sprintf("%.3f", Naive_SE),
+    `OLS CI` = sprintf(
+      "[%.3f, %.3f]", Naive_CI_Lower, Naive_CI_Upper
+    ),
+    `Boot. SE` = sprintf("%.3f", Bootstrap_SE),
+    `Boot. CI` = sprintf(
+      "[%.3f, %.3f]", Bootstrap_CI_Lower, Bootstrap_CI_Upper
+    ),
+    `p` = format.pval(P_Value, digits = 3, eps = 0.001)
+  )
+
+kable(regression_table, row.names = FALSE)
+
+```
+
+See @tbl-regression-results.
+
+*Note.* Stress (z) = standardized stress; OLS SE = conventional standard error; Boot. SE = bootstrap standard error; CI = confidence interval. Both intervals use a `r 100 * (1 - regression_alpha)`% confidence level. Control is the reference group. P-values are based on conventional OLS inference. Bootstrap confidence intervals use a normal approximation.
+
+The estimated intercept was `r round(coef(regression_model)["(Intercept)"], 3)`, representing expected performance for the control group at the mean of the originally observed stress values.
+
+Holding treatment group membership constant, a one-standard-deviation increase in stress was associated with an estimated difference of `r round(coef(regression_model)["stress_z"], 3)` units in performance. The conventional confidence interval ranged from `r round(naive_ci["stress_z", 1], 3)` to `r round(naive_ci["stress_z", 2], 3)`, while the bootstrap-based confidence interval ranged from `r round(bootstrap_ci$Lower_CI[2], 3)` to `r round(bootstrap_ci$Upper_CI[2], 3)`.
+
+The estimated association between stress and performance was small relative to the observed variability in performance. Both confidence intervals included zero and were compatible with negative and positive associations. Consequently, the results provide insufficient statistical evidence to establish the direction of the adjusted population association. This should not be interpreted as evidence that no association exists.
+
+Holding standardized stress constant, the estimated treatment-control difference in performance was `r round(coef(regression_model)["txtreatment"], 3)` units. The conventional confidence interval ranged from `r round(naive_ci["txtreatment", 1], 3)` to `r round(naive_ci["txtreatment", 2], 3)`, while the bootstrap-based confidence interval ranged from `r round(bootstrap_ci$Lower_CI[3], 3)` to `r round(bootstrap_ci$Upper_CI[3], 3)`.
+
+Both intervals excluded zero, providing evidence of a positive adjusted difference in performance between treatment groups. The estimated difference was also appreciable relative to the observed variability in performance. However, the available study information does not establish whether this difference can be attributed causally to treatment group membership.
+
+Relative to the conventional standard errors, the bootstrap standard errors changed by `r sprintf("%+.1f%%", se_percent_change["(Intercept)"])` for the intercept, `r sprintf("%+.1f%%", se_percent_change["stress_z"])` for standardized stress, and `r sprintf("%+.1f%%", se_percent_change["txtreatment"])` for treatment group membership. Negative percentage changes indicate smaller bootstrap standard errors, while positive changes indicate larger bootstrap standard errors.
+
+Although the intercept exhibited a more substantial difference in estimated uncertainty, the standard errors and confidence intervals for the two predictors of substantive interest were relatively similar across estimation approaches.
+
+The substantive conclusions regarding stress and treatment group membership remained consistent across both approaches. Thus, within the selected completed dataset and specified regression model, the empirical conclusions exhibited limited sensitivity to the choice between conventional and bootstrap standard errors.
+
+This agreement does not establish that either approach accurately estimates the true sampling variability. Furthermore, neither approach incorporates between-imputation uncertainty because the regression analysis was conducted using a single completed dataset.
+
+#### Computational Verification
+
+The empirical regression model was re-estimated using the custom matrix-based regression function developed in Assignment 04 to verify numerical agreement with R's packaged estimation procedure.
+
+The outcome vector and predictor matrix were extracted directly from the fitted regression model to ensure that both implementations used identical observations, predictor values, and categorical variable coding. The intercept column was removed from the extracted predictor matrix because the custom function adds an intercept internally.
+
+```{r}
+#| label: tbl-regression-verification
+#| tbl-cap: "Numerical comparison of packaged and custom regression estimates."
+
+# Extract the outcome and predictor matrix
+y_empirical <- model.response(model.frame(regression_model))
+
+# Remove the intercept because the custom function adds it
+X_empirical <- model.matrix(regression_model)[, -1, drop = FALSE]
+
+# Estimate the model using the custom function
+custom_regression_model <- fit_matrix_reg(
+  y = y_empirical,
+  X = X_empirical
+)
+
+# Extract coefficient estimates and standard errors
+lm_coefficients <- coef(regression_model)
+
+custom_coefficients <- as.vector(
+  custom_regression_model$coefficients
+)
+
+custom_se <- as.vector(
+  custom_regression_model$standard_errors
+)
+
+# Compare estimation functions
+regression_verification <- data.frame(
+  Parameter = names(lm_coefficients),
+  LM_Estimate = as.numeric(lm_coefficients),
+  Custom_Estimate = custom_coefficients,
+  Estimate_Difference = abs(lm_coefficients - custom_coefficients),
+  LM_SE = as.numeric(naive_se),
+  Custom_SE = custom_se,
+  SE_Difference = abs(naive_se - custom_se),
+  row.names = NULL
+)
+
+# Calculate maximum absolute differences
+max_coefficient_difference <- max(
+  regression_verification$Estimate_Difference
+)
+
+max_se_difference <- max(
+  regression_verification$SE_Difference
+)
+
+# Verify numerical agreement
+stopifnot(
+  max_coefficient_difference <= regression_tolerance,
+  max_se_difference <= regression_tolerance
+)
+
+# Format numerical comparison
+verification_table <- regression_verification %>%
+  transmute(
+    Parameter = c("Intercept", "Stress (z)", "Treatment"),
+    `OLS Est.` = sprintf("%.6f", LM_Estimate),
+    `Custom Est.` = sprintf("%.6f", Custom_Estimate),
+    `Est. Diff.` = sprintf("%.2e", Estimate_Difference),
+    `OLS SE` = sprintf("%.6f", LM_SE),
+    `Custom SE` = sprintf("%.6f", Custom_SE),
+    `SE Diff.` = sprintf("%.2e", SE_Difference)
+  )
+
+kable(verification_table, row.names = FALSE)
+
+```
+
+The maximum absolute difference between the coefficient estimates was `r format(max_coefficient_difference, scientific = TRUE, digits = 3)`, while the maximum absolute difference between the conventional standard errors was `r format(max_se_difference, scientific = TRUE, digits = 3)`. Both differences were below the specified numerical tolerance of `r format(regression_tolerance, scientific = TRUE)`. See @tbl-regression-verification.
+
+The negligible differences are consistent with floating-point arithmetic associated with the different computational approaches used by the two estimation functions.
+
+These findings establish numerical agreement between the custom and packaged implementations for the empirical dataset. Unlike the known-truth verification conducted in the simulation, this comparison does not establish whether the estimated coefficients recover their population values or whether the conventional standard errors accurately reflect sampling variability.
+
+#### Visualization of Regression Effects
+
+The estimated regression relationships were visualized to communicate the magnitude and direction of the adjusted associations between standardized stress, treatment group membership, and performance.
+
+A prediction grid was constructed across the range of standardized stress in the completed dataset for each treatment group. Holding treatment group membership constant while varying stress allows the estimated stress association to be visualized. Comparing predicted performance between groups at the same stress value illustrates the adjusted treatment-control difference.
+
+```{r}
+#| label: regression-predictions
+
+# Create a grid of predictor values
+prediction_data <- expand.grid(
+  stress_z = seq(
+    min(analytic_data$stress_z),
+    max(analytic_data$stress_z),
+    length.out = 100
+  ),
+  tx = levels(analytic_data$tx)
+)
+
+prediction_data$tx <- factor(
+  prediction_data$tx,
+  levels = levels(analytic_data$tx)
+)
+
+# Calculate predicted means and confidence intervals
+predictions <- predict(
+  regression_model,
+  newdata = prediction_data,
+  interval = "confidence",
+  level = 1 - regression_alpha
+)
+
+prediction_data <- bind_cols(
+  prediction_data,
+  as.data.frame(predictions)
+)
+
+# Verify the predicted treatment-control difference
+prediction_difference <-
+  prediction_data$fit[prediction_data$tx == "treatment"] -
+  prediction_data$fit[prediction_data$tx == "control"]
+
+stopifnot(
+  all(is.finite(prediction_data$fit)),
+  all(prediction_data$lwr <= prediction_data$fit),
+  all(prediction_data$fit <= prediction_data$upr),
+  max(abs(
+    prediction_difference - coef(regression_model)["txtreatment"]
+  )) <= regression_tolerance
+)
+
+```
+
+The prediction grid contained `r nrow(prediction_data)` combinations of standardized stress and treatment group membership. Predicted mean performance and conventional pointwise confidence intervals were calculated for each combination.
+
+Computational checks verified that the predictions were finite, the confidence intervals were correctly ordered, and the estimated treatment-control difference remained constant across stress values, consistent with the additive regression specification.
+
+```{r}
+#| label: fig-regression-effects
+#| fig-cap: "Estimated performance across standardized stress levels by treatment group. Shaded regions represent conventional pointwise 95% confidence intervals for mean performance. Points represent observations from the selected completed dataset, including imputed values."
+#| fig-width: 8
+#| fig-height: 5
+
+# Visualize observed and predicted performance
+regression_effects_plot <- ggplot(
+  prediction_data,
+  aes(x = stress_z, y = fit, color = tx, fill = tx)
+) +
+  geom_ribbon(
+    aes(ymin = lwr, ymax = upr),
+    alpha = 0.15,
+    color = NA
+  ) +
+  geom_point(
+    data = analytic_data,
+    aes(x = stress_z, y = performance, color = tx),
+    inherit.aes = FALSE,
+    alpha = 0.5,
+    size = 1.8
+  ) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = c(control = "steelblue", treatment = "orange")) +
+  scale_fill_manual(values = c(control = "steelblue", treatment = "orange")) +
+  labs(
+    x = "Standardized Stress",
+    y = "Performance",
+    color = "Treatment Group",
+    fill = "Treatment Group"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.background = element_rect(fill = "white", colour = NA),
+    panel.background = element_rect(fill = "white", colour = NA),
+    panel.grid = element_line(colour = "grey85")
+  ) +
+  theme(legend.position = "bottom")
+
+regression_effects_plot
+
+```
+
+The fitted regression lines in @fig-regression-effects illustrate the estimated association between standardized stress and performance within each treatment group. Their parallel structure reflects the additive model specification, which imposes a common stress slope rather than estimating separate slopes for each group.
+
+The vertical separation between the fitted lines represents the estimated adjusted treatment-control difference of `r round(coef(regression_model)["txtreatment"], 3)` performance units. Because the model does not include an interaction, this estimated difference remains constant across standardized stress values.
+
+The confidence bands communicate uncertainty in estimated mean performance at individual combinations of stress and treatment group membership. They do not represent prediction intervals for individual observations or simultaneous confidence bands for the entire fitted regression relationship.
+
+Overlap between the confidence bands should not be interpreted as a formal test of the adjusted difference between treatment groups. The coefficient-specific confidence intervals presented in @tbl-regression-results provide the appropriate evidence for evaluating this difference.
+
+The dispersion of observations around the fitted lines illustrates the substantial variability in performance that remains unexplained by the model. The figure also includes imputed values from the selected completed dataset and should therefore be interpreted in conjunction with the missing-data limitations described previously.
+
+Together, the numerical and graphical results indicate a relatively small estimated stress association and a larger adjusted difference between treatment groups. The conclusions regarding these associations remained consistent across conventional and bootstrap uncertainty estimation approaches.
+
+```{r}
+#| label: save-regression-outputs
+#| echo: false
+
+# Save fitted model and bootstrap estimates
+saveRDS(
+  regression_model,
+  "output/regression_model.rds"
+)
+
+saveRDS(
+  bootstrap_estimates,
+  "output/bootstrap_estimates.rds"
+)
+
+# Save numerical results
+write.csv(
+  regression_results,
+  "output/regression_results.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  regression_verification,
+  "output/regression_verification.csv",
+  row.names = FALSE
+)
+
+# Save diagnostic plots
+png(
+  "output/regression_diagnostics.png",
+  width = 8,
+  height = 7,
+  units = "in",
+  res = 300
+)
+
+old_par <- par(mfrow = c(2, 2), bg = "white")
+plot(regression_model, which = c(1, 2, 3, 5),
+     col = "steelblue")
+par(old_par)
+
+invisible(dev.off())
+
+# Save regression effects figure
+ggsave(
+  "output/regression_effects.png",
+  plot = regression_effects_plot,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+```
+
+The fitted regression model, bootstrap coefficient estimates, numerical results, computational verification results, and figures were saved for subsequent inspection and reproducibility. These products allow the regression findings and uncertainty estimates to be examined independently of the rendered report.
+
+## Discussion {#sec-discussion}
+
+This investigation examined how sample size and population effect size influence statistical power and how sensitive empirical regression conclusions are to the method used to estimate uncertainty. The simulation demonstrated that statistical power increased with both sample size and population effect magnitude, while Type I error rates, parameter bias, standard error calibration, and confidence interval coverage remained consistent with expected statistical performance under the specified data-generating conditions. The smallest tested sample sizes meeting the 80% power target were `r format(power_thresholds$min_n_80[power_thresholds$beta1 == 0.1], big.mark = ",")` for the small effect and `r power_thresholds$min_n_80[power_thresholds$beta1 == 0.3]` for the medium effect. These findings illustrate that even when an estimation procedure performs as intended, its ability to detect a population association depends substantially on the conditions under which the analysis is conducted. In the empirical analysis, standardized stress exhibited a relatively small estimated association with performance, whereas treatment group membership exhibited a larger adjusted association. Relative changes from conventional to bootstrap standard errors were `r sprintf("%+.1f%%", se_percent_change["stress_z"])` for stress and `r sprintf("%+.1f%%", se_percent_change["txtreatment"])` for treatment group membership, and the substantive conclusions regarding both predictors remained consistent across estimation approaches. Together, these findings highlight the importance of considering effect magnitude, statistical power, and uncertainty when interpreting regression results. A statistically nonsignificant finding does not necessarily establish the absence of a population association, just as agreement across uncertainty estimation procedures does not necessarily establish the accuracy of either approach.
+
+Several limitations qualify these conclusions. The simulation examined a simplified data-generating process with independent, normally distributed predictors and errors, limiting the generalizability of the estimated power and statistical accuracy to more complex analytical conditions. The empirical analysis involved a fixed sample size, unknown population parameters, potential departures from conventional regression assumptions, and missing values addressed through multiple imputation under an unverifiable missing-at-random assumption. Additionally, the use of a single randomly selected completed dataset, as required by the assignment, prevented the incorporation of between-imputation uncertainty into the reported regression results. The available study information also limits interpretation to adjusted associations rather than causal effects. Although the simulation and empirical analyses provide complementary insights, their separate designs do not establish how sample size, effect magnitude, and uncertainty estimation methods jointly influence regression conclusions under realistic data conditions. Future investigations could extend the simulation to incorporate correlated and categorical predictors, nonnormal or heteroskedastic errors, and different missing-data mechanisms while comparing conventional, bootstrap, and pooled multiple imputation inference across population conditions. Such extensions would provide a more integrated assessment of how analytical conditions and methodological decisions shape the conclusions drawn from multiple linear regression.
+
+## Reproducibility {#sec-reproducibility}
+
+### Computational Reproducibility
+
+The report was developed as a self-contained, click-to-run Quarto document using relative file paths, explicitly specified random seeds, and executable analytical procedures. All required empirical data and custom regression estimation functions are included in the project repository. The analytical workflow automatically creates the output directory and generates the intermediate datasets, simulation results, numerical summaries, and figures required for the analysis. Previously generated analytical outputs are not required to execute the report.
+
+```{r}
+#| label: reproducibility-evidence
+#| echo: false
+
+# Import historical reproducibility evidence
+repro_files <- list.files(
+  "reproducibility",
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+repro_evidence <- setNames(
+  lapply(repro_files, read.csv),
+  tools::file_path_sans_ext(basename(repro_files))
+)
+
+# Extract verification results
+repro_environments <- repro_evidence$environment_comparison
+repro_within <- repro_evidence$within_environment_comparison
+repro_cross <- repro_evidence$cross_environment_comparison
+repro_csv <- repro_evidence$csv_comparison
+repro_selection <- repro_evidence$imputation_selection_comparison
+repro_imputation <- repro_evidence$imputation_summary_comparison
+repro_selected <- repro_evidence$selected_data_comparison
+repro_regression <- repro_evidence$regression_comparison
+repro_verification <- repro_evidence$regression_verification
+
+# Summarize historical output inventory
+repro_n_outputs <- nrow(repro_within)
+
+repro_output_types <- table(
+  tools::file_ext(repro_within$File)
+)
+
+# Summarize within-environment reproducibility
+repro_n_within_identical <- sum(repro_within$Identical)
+
+# Summarize cross-environment reproducibility
+repro_n_cross <- nrow(repro_cross)
+repro_n_cross_identical <- sum(repro_cross$Identical)
+
+repro_pct_cross <- 100 * repro_n_cross_identical /
+  repro_n_cross
+
+# Summarize numerical equivalence
+repro_n_csv <- nrow(repro_csv)
+repro_n_csv_equivalent <- sum(repro_csv$Equivalent)
+
+repro_pct_csv <- 100 * repro_n_csv_equivalent /
+  repro_n_csv
+
+repro_tolerance <- unique(repro_csv$Tolerance)
+```
+
+Computational reproducibility was evaluated by copying the required source files, empirical dataset, and custom estimation functions into a separate directory on the primary computer without including previously generated outputs or rendered documents. The report successfully rendered in both HTML and PDF formats, generating all `r repro_n_outputs` expected analytical outputs (`r repro_output_types[["csv"]]` CSV files, `r repro_output_types[["rds"]]` RDS files, and `r repro_output_types[["png"]]` PNG figures). Comparison of MD5 checksums confirmed that `r repro_n_within_identical` of the `r repro_n_outputs` regenerated files were byte-for-byte identical to those generated in the original project directory. The presentation also rendered successfully using the regenerated analytical outputs.
+
+The historical verification evidence is retained in the `reproducibility/` directory of the project repository. Unlike the analytical outputs generated during each render, these files document completed reproducibility tests and are retained as inputs to the reproducibility assessment. The summaries presented in this section are calculated directly from these records.
+
+The analytical workflow can also be adapted to other datasets with comparable variable structures. Such adaptations would require reviewing the variable definitions, data preparation procedures, model specifications, and imputation assumptions to ensure their appropriateness for the new data. Although the computational procedures are reusable, the analytical decisions and substantive conclusions are specific to the research question and characteristics of the data being analyzed.
+
+### Cross-Environment Portability and Reproducibility
+
+To evaluate computational portability, the same procedures were repeated on a second computer with a different computational environment. @tbl-reproducibility-environments summarizes the software and package versions used in the two environments.
+
+```{r}
+#| label: tbl-reproducibility-environments
+#| tbl-cap: "Computational environments used to evaluate reproducibility and portability."
+
+knitr::kable(
+  repro_environments,
+  col.names = c(
+    "Component",
+    "Primary Environment",
+    "Secondary Environment"
+  ),
+  align = c("l", "l", "l")
+)
+```
+
+The only additional setup required on the second computer was the installation of the `mice` package, which was not previously installed. No modifications to the analytical source files were required. Both report formats and the presentation rendered successfully, and all `r repro_n_cross` expected analytical outputs were regenerated.
+
+Across the two computational environments, `r repro_n_cross_identical` of the `r repro_n_cross` analytical output files (`r round(repro_pct_cross, 1)`%) had identical MD5 checksums, and `r repro_n_csv_equivalent` of the `r repro_n_csv` CSV files (`r round(repro_pct_csv, 1)`%) were numerically equivalent under a comparison tolerance of `r format(repro_tolerance, scientific = TRUE)`. All exported CSV results associated with the power analysis, data preparation, and descriptive analysis were identical. Differences in several serialized R objects were also observed, although their specific causes were not investigated.
+
+```{r}
+#| label: reproducibility-imputation
+#| echo: false
+
+# Verify imputation and selection settings
+repro_same_imputation_seed <- length(
+  unique(repro_selection$Imputation_Seed)
+) == 1
+
+repro_same_selection_seed <- length(
+  unique(repro_selection$Selection_Seed)
+) == 1
+
+repro_same_selection <- length(
+  unique(repro_selection$Selected_Imputation)
+) == 1
+
+stopifnot(
+  repro_same_imputation_seed,
+  repro_same_selection_seed,
+  repro_same_selection
+)
+
+repro_selected_imputation <- unique(
+  repro_selection$Selected_Imputation
+)
+
+# Extract historical mice versions
+repro_mice_versions <- subset(
+  repro_environments,
+  Component == "mice"
+)
+```
+
+Substantive numerical differences first emerged during multiple imputation. Although both environments used identical random seeds and selected completed dataset `r repro_selected_imputation`, the imputed values differed. These differences subsequently propagated into the empirical regression estimates and their associated measures of uncertainty. Differences in the version of `mice` (`r repro_mice_versions$Primary` versus `r repro_mice_versions$Secondary`) represent one plausible explanation; however, because multiple software components differed between environments, the specific source of variation could not be isolated.
+
+```{r}
+#| label: reproducibility-regression
+#| echo: false
+
+# Extract regression results for the two predictors
+repro_stress <- subset(
+  repro_regression,
+  Parameter == "Standardized Stress"
+)
+
+repro_treatment <- subset(
+  repro_regression,
+  Parameter == "Treatment"
+)
+
+# Compare coefficient directions
+repro_stress_negative <- all(
+  repro_stress$Estimate < 0
+)
+
+repro_treatment_positive <- all(
+  repro_treatment$Estimate > 0
+)
+
+# Compare confidence interval conclusions
+repro_stress_includes_zero <- all(
+  repro_stress$Naive_CI_Lower <= 0 &
+  repro_stress$Naive_CI_Upper >= 0 &
+  repro_stress$Bootstrap_CI_Lower <= 0 &
+  repro_stress$Bootstrap_CI_Upper >= 0
+)
+
+repro_treatment_excludes_zero <- all(
+  repro_treatment$Naive_CI_Lower > 0 &
+  repro_treatment$Bootstrap_CI_Lower > 0
+)
+
+# Compare conventional and bootstrap standard errors
+repro_bootstrap_smaller <- all(
+  repro_regression$Bootstrap_SE <
+    repro_regression$Naive_SE
+)
+
+# Verify custom regression estimates
+repro_max_coef_difference <- max(
+  abs(repro_verification$Estimate_Difference)
+)
+
+repro_max_se_difference <- max(
+  abs(repro_verification$SE_Difference)
+)
+
+repro_custom_verified <- all(
+  repro_max_coef_difference < repro_tolerance,
+  repro_max_se_difference < repro_tolerance
+)
+
+# Verify consistency of substantive conclusions
+stopifnot(
+  repro_stress_negative,
+  repro_treatment_positive,
+  repro_stress_includes_zero,
+  repro_treatment_excludes_zero,
+  repro_bootstrap_smaller,
+  repro_custom_verified
+)
+```
+
+Despite these numerical differences, the substantive regression conclusions remained consistent across environments. The estimated association between standardized stress and performance was negative in both environments, with confidence intervals containing zero under both conventional and bootstrap uncertainty estimation. The estimated treatment association was positive in both environments, with confidence intervals excluding zero under both estimation methods. Bootstrap standard errors were consistently smaller than conventional standard errors.
+
+Furthermore, the custom regression estimation functions reproduced the coefficients and conventional standard errors obtained from `lm()` within the specified numerical tolerance in both environments. Across the two environments, the maximum absolute differences in coefficients and standard errors were `r format(repro_max_coef_difference, scientific = TRUE, digits = 3)` and `r format(repro_max_se_difference, scientific = TRUE, digits = 3)`, respectively.
+
+These findings demonstrate computational portability and exact reproducibility of the analytical outputs within the primary environment, while illustrating the limitations of relying exclusively on random seeds to ensure numerical equivalence across software environments. Although the principal substantive conclusions were preserved, exact numerical reproducibility across environments may require additional measures, such as explicit package version management.
+
+### Computational Environment
+
+The following session information documents the R environment and package versions used to render the current report, which may differ from the historical computational environments documented above.
+
+```{r}
+#| label: session-information
 
 sessionInfo()
 ```

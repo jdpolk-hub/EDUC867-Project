@@ -1,0 +1,115 @@
+---
+format:
+  revealjs:
+    theme: simple
+    width: 1280
+    height: 720
+    margin: 0.06
+    slide-number: true
+    transition: none
+    embed-resources: true
+    center: false
+execute:
+  echo: false
+  warning: false
+  message: false
+editor: source
+---
+
+## From Statistical Power to Empirical Evidence {.center}
+
+An Investigation of Multiple Linear Regression
+
+<br>
+
+Joy Polk
+
+Fall 2026
+
+
+## The question
+
+::: {style="font-size: 1.25em; color: #17465b; font-weight: 600;"}
+How do sample size and population effect size influence statistical power, and how sensitive are empirical regression conclusions to the method used to estimate uncertainty?
+:::
+
+### Why does this matter?
+
+- Nonsignificance does not establish the absence of an association.
+- Detecting an association depends on study design.
+- Analytical decisions shape the uncertainty surrounding estimates.
+
+
+
+## The design {.smaller}
+
+:::: {.columns}
+::: {.column width="50%"}
+### Monte Carlo simulation
+
+$$Y_i=2+\beta_1X_{1i}+0.4X_{2i}+\epsilon_i$$
+
+$$\beta_1\in\{0,0.10,0.30\}$$
+
+- Independent standard normal predictors and errors
+- $n$: 50, 100, 200, 400, 600, 1,000
+- 2,500 replications per condition
+- Custom OLS; two-sided tests, $\alpha=.05$
+:::
+::: {.column width="50%"}
+### Empirical application
+
+$$Y_i=\beta_0+\beta_1\mathrm{Stress}_{zi}+\beta_2\mathrm{Tx}_i+\epsilon_i$$
+
+- 100 observations; control reference group
+- 50 imputations; one randomly selected
+- OLS using `lm()`
+- Conventional vs. case-bootstrap SEs (2,500 resamples)
+:::
+::::
+
+
+**Key decisions:** Vary sample size and population effect size; compare uncertainty estimation methods while holding the empirical model and data constant.
+
+
+## Smaller effects require larger samples
+
+![](output/power_plot.png){fig-alt="Statistical power increases with sample size, more rapidly for a population coefficient of 0.30 than 0.10; dashed line indicates 80 percent power." height="540" fig-align="center"}
+
+
+## Empirical conclusions remained consistent
+
+```{r}
+#| label: empirical-results
+results <- read.csv("output/regression_results.csv")
+results <- results[match(c("Standardized Stress", "Treatment"), results$Parameter), ]
+stopifnot(!anyNA(results$Parameter))
+slide_table <- data.frame(
+  Predictor = c("Stress", "Treatment"),
+  Estimate = sprintf("%.3f", results$Estimate),
+  `Naive SE` = sprintf("%.3f", results$Naive_SE),
+  `Bootstrap SE` = sprintf("%.3f", results$Bootstrap_SE),
+  check.names = FALSE
+)
+knitr::kable(slide_table, align = c("l", "r", "r", "r"))
+```
+
+- **Stress:** insufficient evidence of an adjusted association.
+- **Treatment:** evidence of a positive adjusted difference.
+
+Both conclusions are consistent across conventional and bootstrap confidence intervals.
+
+
+## Limitation and next steps
+
+### What remains unresolved?
+
+The simulation and empirical analyses examine different aspects of regression inference under different conditions.
+
+- Simulation: idealized, complete data; conventional inference.
+- Empirical application: missing data, potential unequal error variance, one completed dataset.
+
+### Next step
+
+Extend the simulation to jointly evaluate sample size, population effect size, and uncertainty estimation under more realistic data-generating conditions.
+
